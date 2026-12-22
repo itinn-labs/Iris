@@ -1,0 +1,36 @@
+# Iris for Mac
+
+Check a ticker in the macOS menu bar, then open Iris Studio for a closer look. Iris is a native SwiftUI and AppKit app from ITINN Labs.
+
+[Get started](#build-and-run) · [User guide](GUIDE.md) · [Connect IBKR](GUIDE.md#connect-to-ibkr) · [Contribute](CONTRIBUTING.md) · [GPLv3](LICENSE.txt)
+
+![Iris Studio showing simulated MES candlesticks, trading sessions, volume and RSI](docs/studio.png)
+
+## What you can do
+
+- Check price, daily change, candle countdown and market data freshness from the menu bar.
+- Compare up to 16 tickers in [Overview](GUIDE.md#overview). Sync zoom, time and crosshairs, or link individual charts by symbol.
+- Inspect candlesticks, volume and indicators. Save presets and [draw on a chart](GUIDE.md#drawings-and-measurements).
+- Test Hull and WaveTrend [strategies](GUIDE.md#strategies) on historical candles, or run local forward tests in [Iris Paper](GUIDE.md#iris-paper).
+
+Start with Demo to explore synthetic prices without signing in. Import your own CSV history, use a personal MarketData.app token or connect Interactive Brokers through Trader Workstation or IB Gateway.
+
+**Live IBKR accounts are read-only.** Iris Paper simulates orders locally. The separate IBKR Paper feature requires a paper login and manual authorization. Strategies cannot place broker orders. Simulations are hypothetical.
+
+## Build and run
+
+Use macOS 14 or newer, full Xcode with Swift 6, Go 1.26.5 or newer, and the Protocol Buffers compiler. With Homebrew, install the last two using `brew install go protobuf`. The build fetches pinned Go modules and [regenerates broker message code](Bridge/README.md).
+
+```sh
+git clone https://github.com/itinn-labs/Iris.git
+cd Iris
+./build.sh
+```
+
+Open the **Iris.app** at the path printed on the last line. The first launch offers a guided setup. Choose **Explore Iris** for simulated charts or **Interactive Brokers** for a local connection. Reopen setup from **Iris → Welcome to Iris…**. The build uses a local ad hoc signature. See [packaging](Packaging/README.md) for universal builds.
+
+## Project and license
+
+This repository publishes reviewed snapshots. Fork a release, make a focused change and open a pull request against `main`. See [testing and contribution guidelines](CONTRIBUTING.md).
+
+Copyright © 2026 itinn s.r.o. Iris is free software under the [GNU General Public License, version 3 only](LICENSE.txt), provided without warranty. Third-party components retain their applicable notices and licenses. No subscription, account access or market data redistribution rights come with the source. Iris is independent of Interactive Brokers.

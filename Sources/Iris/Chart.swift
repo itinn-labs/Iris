@@ -1,0 +1,1917 @@
+import SwiftUI
+
+enum OscillatorPane { case rsi, wave }
+
+struct PaneScale: Equatable {
+    var center: Double
+    var span: Double
+
+    func value(at fraction: Double) -> Double { center + (0.5 - fraction) * span }
+    func fraction(at value: Double) -> Double { 0.5 + (center - value) / span }
+
+    func zoomed(by factor: Double, at anchor: Double, fit: PaneScale) -> PaneScale {
+        let next = min(fit.span * 4, max(fit.span / 8, span / factor))
+        return PaneScale(center: value(at: anchor) - (0.5 - anchor) * next, span: next)
+    }
+}
+
+struct Viewport {
+    var paneScales = [OscillatorPane: PaneScale]()
+    var paneHeights = [OscillatorPane: CGFloat]() // Fractions of the chart height.
+    var tileBars: CGFloat?
+    var spacing: CGFloat = 10
+    static func initialSpacing(_ interval: Interval, compact: Bool) -> CGFloat {
+        if interval == .month { return compact ? 12 : 20 }
+        return compact ? 8 : 10
+    }
+    var offset: CGFloat = 0  // Bars back from the newest candle. Negative values leave space after it.
+    // Fractions of the fitted price range, measured down from its top.
+    private(set) var priceOffset: Double = 0
+    private(set) var priceSpan: Double = 1
+    private(set) var pinnedPrices: (top: Double, range: Double)?
+    var canPanPrice: Bool { priceSpan != 1 || pinnedPrices != nil }
+
+    func limited(width: CGFloat, count: Int) -> CGFloat {
+        let visible = max(0, width / spacing)
+        // Keep the last three candles in view when dragging left.
+        return min(max(offset, min(0, 2 - visible)), max(0, CGFloat(count - 1) - visible))
+    }
+
+    mutating func zoom(factor: CGFloat, fromRight: CGFloat, limits: ClosedRange<CGFloat> = 2.5...58) {
+        let anchor = offset + fromRight / spacing
+        spacing = min(limits.upperBound, max(limits.lowerBound, spacing * factor))
+        let shifted = anchor - fromRight / spacing
+        // Zooming out on a chart following the latest bar should not introduce a gap.
+        offset = offset < 0 ? shifted : max(0, shifted)
+    }
+
+    mutating func zoomPrice(factor: Double, fromTop: Double) {
+        let next = min(4, max(0.125, priceSpan / factor))
+        let start = priceOffset + fromTop * (priceSpan - next)
+        // Once the user positions the chart, zoom around that position without snapping back.
+        priceOffset = pinnedPrices == nil ? min(max(0, 1 - next), max(min(0, 1 - next), start)) : start
+        priceSpan = next
+    }
+
+    mutating func panPrice(by fraction: Double, fit: (top: Double, range: Double)) {
+        guard canPanPrice else { return }
+        pinnedPrices = pinnedPrices ?? fit
+        priceOffset -= fraction * priceSpan
+    }
+
+    mutating func fitPrice() {
+        pinnedPrices = nil
+        priceOffset = 0
+        priceSpan = 1
+    }
+
+    mutating func follow(_ other: Viewport, fit: (top: Double, range: Double)?) {
+        offset = other.offset
+        tileBars = other.tileBars
+        priceOffset = other.priceOffset
+        priceSpan = other.priceSpan
+        // Never copy an absolute price range between instruments.
+        pinnedPrices = other.pinnedPrices == nil ? nil : (pinnedPrices ?? fit)
+    }
+}
+
+struct Chart: NSViewRepresentable {
+    let plot: CandlePlot
+    let sessions: SessionBars
+    let price: Double?
+    let instrument: Instrument
+    let interval: Interval
+    let compact: Bool
+    let timeZone: TimeZone
+    let indicators: Indicators
+    let simulation: HullSimulation?
+    @Binding var inspected: Candle?
+    let requestOlder: (Int) -> Void
+    var wavePending = false
+    var waveClose: Int?
+    var activate: (() -> Void)? = nil
+    var overview: OverviewOptions? = nil
+    var timeline: OverviewTimeline? = nil
+    var drawings: DrawingLayer? = nil
+    var account = AccountOverlay()
+    var practice: IrisPaper?
+    var paperChart: PaperChart?
+    var countdown: String?
+    @Environment(\.colorScheme) var scheme
+
+    // SwiftUI can briefly create two placements of the same pane while switching tabs.
+    // Only the placement in the window should own the pane's retained plot.
+    final class Host: NSView {
+        var plot: CandlePlot? {
+            didSet {
+                if oldValue !== plot, oldValue?.superview === self { oldValue?.removeFromSuperview() }
+                attach()
+            }
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            attach()
+        }
+
+        private func attach() {
+            guard window != nil, let plot, plot.superview !== self else { return }
+            plot.frame = bounds
+            plot.autoresizingMask = [.width, .height]
+            addSubview(plot)
+        }
+    }
+
+    func makeNSView(context: Context) -> Host { Host() }
+
+    @ViewBuilder func priceCountdown(store: MarketStore, enabled: Bool) -> some View {
+        if enabled {
+            TimelineView(CandleCountdown.schedule) { context in
+                withCountdown(store.candleSecondsLeft(at: context.date))
+            }
+        } else {
+            self
+        }
+    }
+
+    private func withCountdown(_ seconds: Int?) -> Chart {
+        var chart = self
+        chart.countdown = seconds.map(CandleCountdown.label)
+        return chart
+    }
+
+    func updateNSView(_ host: Host, context: Context) {
+        host.plot = plot
+        let view = plot
+        view.practice = practice
+        view.paperChart = paperChart
+        view.countdown = countdown
+        view.account = account
+        view.drawing.attach(to: plot, layer: drawings)
+        view.configure(sessions.displayed, price: price, instrument: instrument, interval: interval,
+                       compact: compact, dark: scheme == .dark, indicators: indicators, simulation: simulation,
+                       timeZone: timeZone, sessions: sessions, overview: overview, wavePending: wavePending, waveClose: waveClose)
+        view.link(timeline)
+        let selection = $inspected
+        view.activate = activate
+        view.requestOlder = requestOlder
+        view.inspect = { if selection.wrappedValue != $0 { selection.wrappedValue = $0 } }
+    }
+}
+
+enum Ink {
+    static func accent(_ dark: Bool) -> NSColor { color(dark ? 0xaaa1ff : 0x6251ce) }
+    static func overlay(_ rgb: Int, dark: Bool) -> NSColor {
+        if rgb == 0 && dark { return color(0xedf0f5) }
+        if rgb == 0xffffff && !dark { return color(0x697586) }
+        if rgb == 0x673ab7 && dark { return color(0xa684f4) }
+        if rgb == 0x2962ff && dark { return color(0x578aff) }
+        return color(rgb)
+    }
+
+    // Small quote text needs more contrast on white than a filled candle does.
+    static func movement(_ change: Double, dark: Bool) -> Color {
+        guard change != 0 else { return .secondary }
+        if dark { return Color(nsColor: change > 0 ? up(true) : down(true)) }
+        return Color(nsColor: color(change > 0 ? 0x00715f : 0xc42244))
+    }
+
+    static func up(_ dark: Bool) -> NSColor { dark ? color(0x20c7a6) : color(0x00977f) }
+    static func down(_ dark: Bool) -> NSColor { dark ? color(0xff667b) : color(0xe1495b) }
+    static func surface(_ dark: Bool) -> NSColor { color(dark ? 0x141820 : 0xffffff) }
+    static func color(_ rgb: Int) -> NSColor {
+        NSColor(srgbRed: CGFloat(rgb >> 16) / 255, green: CGFloat((rgb >> 8) & 255) / 255,
+                blue: CGFloat(rgb & 255) / 255, alpha: 1)
+    }
+}
+
+final class CandlePlot: NSView {
+    override var isFlipped: Bool { true }
+    override var isOpaque: Bool { true }
+
+    let drawing = DrawingInteraction()
+    weak var practice: IrisPaper?
+    var paperChart: PaperChart?
+    var account = AccountOverlay() {
+        didSet {
+            if oldValue.editable != account.editable {
+                exitHandles.removeAll()
+                exitDrag = nil
+                exitNotice = nil
+            }
+        }
+    }
+    private(set) var exitHandles = [ChartExitHandle]()
+    private(set) var exitDrag: ChartExitDrag?
+    private var exitNotice: String?
+    private var pendingFill: BrokerFill?
+
+    var drawingCompact: Bool { compact }
+    var canChooseDrawing: Bool {
+        drawing.editable && !data.isEmpty && drag == nil && exitDrag == nil && !drawing.busy && drawing.editor == nil
+    }
+    override var acceptsFirstResponder: Bool { drawing.editable }
+
+    private var data = [Candle]()
+    private var chartHours = TradingHours.extended
+    private var lastExtendedBar: Candle?
+    private var levelPrices = [Date: (high: Double, low: Double)]()
+    private var price: Double?
+    var countdown: String?
+    private var interval = Interval.five
+    private var instrument = Instrument.catalog[0]
+    private var compact = false
+    private(set) var overview: OverviewOptions?
+    private weak var timeline: OverviewTimeline?
+    private var dark = false
+    private(set) var indicators = Indicators()
+    private var periods: TradingPeriods?
+    private(set) var wavePoints = [WaveTrend.Point?]()
+    private var wavePending = false
+    private var formingWaveBar = false
+    private var oscillator = [RSISettings.Point?]()
+    private(set) var priceLines = [PriceLine]()
+    private var simulation: HullSimulation?
+    private var hasWave: Bool { !wavePoints.isEmpty }
+    private(set) var selectedTrade: HullSimulation.Trade?
+    private(set) var tradeMarks = [TradeMark]()
+    private(set) var practiceMarks = [PracticeMark]()
+    private(set) var port = Viewport()
+    private var tracking: NSTrackingArea?
+    private static weak var cursorOwner: CandlePlot?
+    private var chartCursor: NSCursor?
+    private var pointer: CGPoint?
+    private enum DragMode {
+        case zoom(Axis), pan(movesPrice: Bool, pane: OscillatorPane?)
+        case resize(OscillatorPane, initialHeight: CGFloat, otherHeight: CGFloat)
+    }
+    private var drag: (mode: DragMode, point: CGPoint, initial: Viewport, moved: Bool)?
+    private var calendar = Calendar(identifier: .gregorian)
+    private let timeLabel = DateFormatter()
+    private let dateLabel = DateFormatter()
+    private let crossLabel = DateFormatter()
+    var inspect: ((Candle?) -> Void)?
+    var activate: (() -> Void)?
+    var requestOlder: ((Int) -> Void)?
+
+    private var right: CGFloat { bounds.width - (overview != nil ? 56 : compact ? 67 : 84) }
+    private var latestX: CGFloat { right - (overview == nil ? min(54, max(14, right * 0.057)) : port.spacing / 2) }
+    private var visibleTrade: HullSimulation.Trade? {
+        guard let trade = selectedTrade, x(trade.exit) >= 0, x(trade.position.entry) < right else { return nil }
+        return trade
+    }
+    var tradeStripHeight: CGFloat {
+        guard visibleTrade != nil else { return 0 }
+        return compact || right < 440 || bounds.height < (hasWave ? 450 : indicators.rsi ? 370 : 280) ? 44 : 0
+    }
+    private var chartBottom: CGFloat { bounds.height - tradeStripHeight }
+    private var bottom: CGFloat { chartBottom - (overview != nil ? 21 : compact ? 26 : 34) }
+    private var paneMinimum: CGFloat { min(compact ? 48 : 64, max(0, bottom - priceTop) * 0.24) }
+    private var paneBudget: CGFloat { max(0, bottom - priceTop - min(compact ? 64 : 90, (bottom - priceTop) * 0.45)) }
+    private func paneHeight(_ pane: OscillatorPane) -> CGFloat {
+        let both = indicators.rsi && hasWave
+        let fallback: CGFloat = both ? (compact ? 0.225 : 0.205) : (compact ? 0.31 : 0.28)
+        let desired = bottom * (port.paneHeights[pane] ?? fallback)
+        let reserved = !both ? 0 : pane == .wave ? paneMinimum : paneHeight(.wave)
+        return min(paneBudget - reserved, max(paneMinimum, desired))
+    }
+    var waveStart: CGFloat { hasWave ? bottom - paneHeight(.wave) : bottom }
+    var priceBottom: CGFloat { indicators.rsi ? waveStart - paneHeight(.rsi) : waveStart }
+    private var waveTop: CGFloat { waveStart + (compact ? 17 : 21) }
+    private var waveHeight: CGFloat { max(1, bottom - waveTop - 8) }
+    private var planHeight: CGFloat = 0
+    private var indicatorHeight: CGFloat {
+        if overview != nil { return 0 }
+        if compact && bounds.height < 210 && tradeStripHeight > 0 { return 0 }
+        return priceLines.isEmpty && simulation == nil ? 0 : (compact ? 17 : 23)
+    }
+    private var legendHeight: CGFloat { indicatorHeight + planHeight }
+    private var priceTop: CGFloat { legendHeight + (indicators.sessions && !interval.weeklyLevels ? (compact ? 16 : 21) : 0) }
+    private var priceHeight: CGFloat { max(1, priceBottom - priceTop) }
+    private var priceAxis: CGRect {
+        CGRect(x: right, y: priceTop, width: bounds.width - right, height: priceHeight)
+    }
+    func containsPlot(_ point: CGPoint) -> Bool {
+        point.x < right && point.y >= priceTop && point.y < priceBottom
+    }
+    private var rsiTop: CGFloat { priceBottom + (compact ? 13 : 18) }
+    private var rsiHeight: CGFloat { max(1, waveStart - rsiTop - 3) }
+    private var waveFit = PaneScale(center: 0, span: 160)
+
+    private func pane(at point: CGPoint) -> OscillatorPane? {
+        guard point.y < bottom else { return nil }
+        if hasWave && point.y >= waveStart { return .wave }
+        if indicators.rsi && point.y >= priceBottom { return .rsi }
+        return nil
+    }
+
+    private func divider(at point: CGPoint) -> OscillatorPane? {
+        if hasWave && abs(point.y - waveStart) <= 4 { return .wave }
+        if indicators.rsi && abs(point.y - priceBottom) <= 4 { return .rsi }
+        return nil
+    }
+
+    private func fit(_ pane: OscillatorPane) -> PaneScale {
+        pane == .wave ? waveFit : PaneScale(center: 50, span: 100)
+    }
+
+    private func scale(_ pane: OscillatorPane) -> PaneScale { port.paneScales[pane] ?? fit(pane) }
+
+    private func paneFraction(_ y: CGFloat, in pane: OscillatorPane) -> CGFloat {
+        pane == .wave ? (y - waveTop) / waveHeight : (y - rsiTop) / rsiHeight
+    }
+
+    private var columnCount: Int { timeline?.times.count ?? data.count }
+    private var offset: CGFloat { port.limited(width: latestX - port.spacing / 2, count: columnCount) }
+    private func column(_ i: Int) -> Int {
+        guard let timeline, data.indices.contains(i) else { return i }
+        return timeline.index(data[i].time) ?? i
+    }
+    private func columnX(_ slot: Int) -> CGFloat {
+        latestX + (CGFloat(slot - columnCount + 1) + offset) * port.spacing
+    }
+    func x(_ i: Int) -> CGFloat { columnX(column(i)) }
+    private func gap(before i: Int) -> Bool {
+        timeline != nil && i > 0 && column(i) > column(i - 1) + 1
+            && (!interval.isIntraday || data[i].time - data[i - 1].time > interval.seconds)
+    }
+    private func columnAt(_ x: CGFloat) -> Int {
+        columnCount - 1 + Int(((x - latestX) / port.spacing - offset).rounded())
+    }
+    private func index(_ x: CGFloat) -> Int {
+        let target = columnAt(x)
+        guard timeline != nil else { return min(data.count - 1, max(0, target)) }
+        var lo = 0, hi = data.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if column(mid) < target { lo = mid + 1 } else { hi = mid }
+        }
+        return min(data.count - 1, lo)
+    }
+
+    var rightEdgeTime: Int? {
+        guard !data.isEmpty else { return nil }
+        return data[index(latestX)].time
+    }
+
+    func link(_ next: OverviewTimeline?) {
+        guard timeline != nil || next != nil else { return }
+        if timeline !== next {
+            if next == nil, !data.isEmpty, port.offset > 0 {
+                port.offset = CGFloat(data.count - 1 - index(latestX))
+            }
+            timeline?.hover(nil, from: self)
+            timeline = next
+            pointer = nil
+            needsDisplay = true
+        }
+        next?.refresh()
+        if let next { follow(next.view) }
+    }
+
+    func follow(_ view: Viewport) {
+        guard timeline != nil, let overview else { return }
+        let pin = view.pinnedPrices != nil && port.pinnedPrices == nil && !data.isEmpty && right > 0
+        let fit = pin ? fittedPrices(index(0)...index(right), levels: []) : nil
+        port.follow(view, fit: fit)
+        if right > 0 { port.spacing = right / (view.tileBars ?? CGFloat(overview.bars)) }
+        needsDisplay = true
+    }
+
+    var hoveredIndex: Int? {
+        if let timeline {
+            guard let slot = timeline.cursorColumn, !data.isEmpty else { return nil }
+            let i = index(columnX(slot))
+            return timeline.index(data[i].time) == slot ? i : nil
+        }
+        guard let pointer, !data.isEmpty else { return nil }
+        let i = index(pointer.x)
+        return abs(pointer.x - x(i)) <= port.spacing / 2 ? i : nil
+    }
+
+    func configure(_ bars: [Candle], price: Double?, instrument: Instrument,
+                   interval: Interval, compact: Bool, dark: Bool, indicators: Indicators, simulation: HullSimulation? = nil,
+                   timeZone: TimeZone? = nil, sessions: SessionBars? = nil, overview: OverviewOptions? = nil,
+                   wavePending: Bool = false, waveClose: Int? = nil) {
+        let tileZoomChanged = self.overview?.bars != overview?.bars
+        self.overview = overview
+        let hours = sessions?.hours ?? .extended
+        let sessionChanged = chartHours != hours
+        let latest = sessions?.extended.last
+        let changed = self.instrument != instrument || self.interval != interval || bars != data || sessionChanged
+            || (indicators.highLow && indicators.hours.highLow == .extended && latest != lastExtendedBar)
+        lastExtendedBar = latest
+        if changed || simulation == nil { tradeMarks.removeAll(keepingCapacity: true) }
+        // Moving the volume sliders only affects drawing. Reuse the calculated indicator series.
+        self.indicators.volumeSettings = indicators.volumeSettings
+        let forming = waveClose.map { $0 > Int(Date.now.timeIntervalSince1970) } ?? false
+        if changed || formingWaveBar != forming || self.wavePending != wavePending || self.indicators != indicators || simulation?.indicators != self.simulation?.indicators {
+            formingWaveBar = forming
+            self.wavePending = wavePending
+            let inputs = sessions ?? SessionBars(bars, instrument: instrument, interval: interval)
+            let other: TradingHours = hours == .extended ? .regular : .extended
+            let levels = indicators.hours.highLow.hours(on: hours)
+            let vwap = indicators.hours.vwap.hours(on: hours)
+            let rsi = indicators.hours.rsi.hours(on: hours)
+            func groups(_ input: TradingHours) -> TradingPeriods {
+                if !interval.weeklyLevels, let simulation, simulation.inputHours == input { return simulation.periods }
+                return TradingPeriods(inputs.bars(input), instrument: instrument, interval: interval)
+            }
+            periods = indicators.sessions || indicators.highLow || indicators.vwap ? groups(hours) : nil
+            let alternate = (indicators.highLow && levels == other) || (indicators.vwap && vwap == other) ? groups(other) : nil
+            levelPrices.removeAll(keepingCapacity: true)
+            if indicators.highLow {
+                let source = inputs.bars(levels)
+                for period in (levels == hours ? periods : alternate)?.periods ?? [] {
+                    levelPrices[period.date] = (source[period.high].high, source[period.low].low)
+                }
+            }
+            oscillator = indicators.rsi ? inputs.project(indicators.settings.calculate(inputs.bars(rsi)), from: rsi) : []
+            if indicators.waveTrend {
+                let input = indicators.wave.session.hours(on: hours)
+                let points = indicators.wave.calculate(inputs.bars(input), instrument: instrument, interval: interval,
+                                                       hours: input, pending: wavePending, lastClose: waveClose)
+                wavePoints = inputs.project(points, from: input)
+            } else if let simulation, simulation.indicators.wave?.showPane == true, simulation.wavePoints.count == bars.count {
+                wavePoints = simulation.wavePoints
+            } else {
+                wavePoints = []
+            }
+            // Draw the chart's own lines last so their colors win when the curves coincide.
+            priceLines = (simulation?.overlays ?? []) + indicators.priceLines(bars, periods: vwap == hours ? periods : alternate,
+                                                                               sessions: inputs)
+        }
+        if let trade = selectedTrade {
+            // A history refresh may shift the bar indices. Keep the same entry, never a neighboring trade.
+            let stamp = data[trade.position.entry].time
+            selectedTrade = self.interval == interval && self.instrument == instrument ? simulation?.trades.first {
+                bars[$0.position.entry].time == stamp && $0.position.side == trade.position.side
+            } : nil
+        }
+        self.simulation = simulation
+        self.indicators = indicators
+        // A daily bar's timestamp encodes its exchange date, not a local instant.
+        let zone = !interval.isIntraday ? instrument.zone : (timeZone ?? instrument.zone)
+        let continuous = bars.last?.mesExpiry != nil
+        if self.interval != interval || calendar.timeZone != zone || data.isEmpty || continuous != (data.last?.mesExpiry != nil) {
+            calendar.timeZone = zone
+            for formatter in [timeLabel, dateLabel, crossLabel] {
+                formatter.locale = Locale(identifier: "en_US_POSIX")
+                formatter.timeZone = zone
+            }
+            timeLabel.dateFormat = "HH:mm"
+            dateLabel.dateFormat = interval == .month ? "MMM ’yy" : continuous || interval == .week ? "MMM d ’yy" : "MMM d"
+            let dateFormat = interval == .month ? "MMMM yyyy" : continuous || !interval.isIntraday ? "EEE, MMM d yyyy" : "EEE, MMM d"
+            crossLabel.dateFormat = !interval.isIntraday ? dateFormat : dateFormat + "   HH:mm z"
+        }
+        if self.instrument != instrument || self.interval != interval || self.compact != compact || data.isEmpty || sessionChanged || tileZoomChanged {
+            port = Viewport(paneHeights: port.paneHeights, spacing: Viewport.initialSpacing(interval, compact: compact))
+            drawing.cancel()
+            drawing.scale = nil
+            exitHandles.removeAll()
+            exitDrag = nil
+            exitNotice = nil
+            drag = nil
+            pointer = nil
+            toolTip = nil
+        } else if let last = data.last, let newest = bars.last, newest.time > last.time,
+                  let previous = bars.lastIndex(where: { $0.time == last.time }) {
+            // Offset is measured from the right. Only new live bars move it,
+            // even if a historical page was delivered in the same frame.
+            let added = CGFloat(bars.count - 1 - previous)
+            if port.offset > 0 { port.offset += added }
+            if let drag, drag.initial.offset > 0 { self.drag?.initial.offset += added }
+        }
+        data = bars
+        chartHours = hours
+        self.price = price
+        self.instrument = instrument
+        self.interval = interval
+        self.dark = dark
+        self.compact = compact
+        if let fill = pendingFill {
+            if account.focus != fill { pendingFill = nil }
+            else if !bars.isEmpty { revealAccountTrade(fill) }
+        }
+        needsDisplay = true
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking); self.tracking = nil }
+        let area = NSTrackingArea(rect: .zero, options: [.activeAlways, .inVisibleRect, .mouseEnteredAndExited,
+                                                        .mouseMoved, .cursorUpdate], owner: self)
+        addTrackingArea(area)
+        tracking = area
+    }
+
+    private func restoreCursor() {
+        // A neighboring chart can get its enter event before this one's exit.
+        guard Self.cursorOwner === self else { return }
+        Self.cursorOwner = nil
+        // Leave native control cursors alone, especially the text insertion beam.
+        if let chartCursor, NSCursor.current == chartCursor { NSCursor.arrow.set() }
+        chartCursor = nil
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if window !== newWindow {
+            restoreCursor()
+            if newWindow == nil {
+                timeline?.hover(nil, from: self)
+                account = AccountOverlay()
+                pendingFill = nil
+            }
+            pointer = nil
+            drag = nil
+        }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
+    private func exitHandle(at point: CGPoint) -> ChartExitHandle? {
+        guard !exitHandles.isEmpty, practice != nil, drawing.editable, drawing.tool == nil,
+              !drawing.busy, drawing.scale?.area.contains(point) == true else { return nil }
+        if let badge = exitHandles.first(where: { $0.badge.contains(point) }) { return badge }
+        let line = exitHandles.filter { $0.line.contains(point) }
+            .min { abs($0.line.midY - point.y) < abs($1.line.midY - point.y) }
+        return line != nil && drawing.hit(point) == nil ? line : nil
+    }
+
+    private func cursor(at point: CGPoint) -> NSCursor {
+        if exitDrag != nil { return .resizeUpDown }
+        switch drag?.mode {
+        case .pan: return .closedHand
+        case .resize: return .resizeUpDown
+        case .zoom(let axis): return axis == .horizontal ? .resizeLeftRight : .resizeUpDown
+        case nil: break
+        }
+        if drawing.busy { return drawing.tool == nil ? .closedHand : .crosshair }
+        if point.y >= chartBottom { return .pointingHand }
+        if divider(at: point) != nil || priceAxis.contains(point) || (point.x >= right && pane(at: point) != nil) { return .resizeUpDown }
+        if point.y >= bottom { return .resizeLeftRight }
+        guard point.x < right, point.y >= legendHeight else { return .arrow }
+        if drawing.tool == nil {
+            if exitHandle(at: point) != nil { return .resizeUpDown }
+            if let (item, _) = drawing.hit(point) { return item.locked ? .pointingHand : .openHand }
+            if trade(at: point) != nil { return .pointingHand }
+        }
+        return .crosshair
+    }
+
+    // As first responder for drawing shortcuts, a chart can receive moves over
+    // the toolbar, a sibling chart or a control covering the plot.
+    private func updateCursor(for event: NSEvent) -> CGPoint? {
+        guard let window, event.window === window, let content = window.contentView,
+              !data.isEmpty else { restoreCursor(); return nil }
+        let point = convert(event.locationInWindow, from: nil)
+        if drag == nil && !drawing.busy {
+            let location = convert(point, to: content.superview)
+            guard visibleRect.contains(point), content.hitTest(location) === self else {
+                restoreCursor()
+                return nil
+            }
+        }
+        let next = cursor(at: point)
+        if let previous = Self.cursorOwner, previous !== self { previous.hover(nil) }
+        next.set()
+        Self.cursorOwner = self
+        chartCursor = next
+        return point
+    }
+
+    override func cursorUpdate(with event: NSEvent) {
+        _ = updateCursor(for: event)
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        guard let point = updateCursor(for: event) else {
+            if pointer != nil { hover(nil) }
+            return
+        }
+        if let handle = exitHandle(at: point) {
+            hover(nil)
+            if case .ibkr = account.editable {
+                toolTip = "Drag IBKR Paper \(handle.exit.rawValue). Release to review or press Esc to cancel."
+            } else {
+                toolTip = "Drag to place Iris Paper \(handle.exit.rawValue). Release to save or press Esc to cancel."
+            }
+            return
+        }
+        drawing.move(point, snap: event.modifierFlags.contains(.command))
+        hover(point)
+    }
+    override func mouseExited(with event: NSEvent) {
+        if drag == nil && !drawing.busy { restoreCursor() }
+        hover(nil)
+    }
+    override func mouseDown(with event: NSEvent) {
+        activate?()
+        exitNotice = nil
+        let point = convert(event.locationInWindow, from: nil)
+        if point.y >= chartBottom {
+            selectedTrade = nil
+            hover(nil)
+            return
+        }
+        if let divider = divider(at: point) {
+            if event.clickCount == 2 {
+                port.paneHeights.removeAll()
+            } else {
+                let other = divider == .wave ? waveStart - priceBottom : bottom - waveStart
+                drag = (.resize(divider, initialHeight: paneHeight(divider), otherHeight: other), point, port, false)
+            }
+            hover(nil)
+            return
+        }
+        if event.clickCount == 1, event.modifierFlags.intersection([.shift, .command, .control]).isEmpty,
+           let handle = exitHandle(at: point), let subject = account.editable, let scale = drawing.scale {
+            drawing.focus()
+            drag = nil
+            exitDrag = ChartExitDrag(subject: subject, handle: handle, scale: scale, start: point, point: point)
+            hover(nil)
+            cursorUpdate(with: event)
+            return
+        }
+        if drawing.down(point, snap: event.modifierFlags.contains(.command), clicks: event.clickCount,
+                        measure: event.modifierFlags.contains(.shift)) {
+            drag = nil
+            hover(nil)
+            cursorUpdate(with: event)
+            return
+        }
+        if event.clickCount == 2 {
+            if let pane = pane(at: point) {
+                port.paneScales[pane] = nil
+                hover(nil)
+            } else if priceAxis.contains(point) {
+                port.fitPrice()
+                timeline?.navigate(from: self)
+                hover(nil)
+            } else if overview == nil || !containsPlot(point) {
+                reset()
+            }
+            return
+        }
+        let mode: DragMode
+        if priceAxis.contains(point) || (point.x >= right && pane(at: point) != nil) {
+            mode = .zoom(.vertical)
+        } else if point.y >= bottom {
+            mode = .zoom(.horizontal)
+        } else {
+            mode = .pan(movesPrice: containsPlot(point) && port.canPanPrice, pane: pane(at: point))
+        }
+        drag = (mode, point, port, false)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        if exitDrag != nil {
+            exitDrag?.point = convert(event.locationInWindow, from: nil)
+            needsDisplay = true
+            cursorUpdate(with: event)
+            return
+        }
+        if drawing.busy {
+            drawing.move(convert(event.locationInWindow, from: nil), snap: event.modifierFlags.contains(.command))
+            cursorUpdate(with: event)
+            return
+        }
+        guard let drag, !data.isEmpty else { return }
+        let point = convert(event.locationInWindow, from: nil)
+        let dx = point.x - drag.point.x
+        let dy = point.y - drag.point.y
+        if case .pan = drag.mode, !drag.moved && hypot(dx, dy) < 3 { return }
+        self.drag?.moved = true
+        switch drag.mode {
+        case .zoom(let axis):
+            // Use total displacement from mouse-down, so reversing a drag restores the original scale.
+            let distance = axis == .horizontal ? dx : -dy
+            port = drag.initial
+            if distance != 0 { zoom(exp2(distance / 120), at: drag.point) }
+            else { timeline?.navigate(from: self) }
+            hover(nil)
+        case .resize(let pane, let initial, let other):
+            guard bottom > 0 else { return }
+            // The lower divider redistributes space between the two indicators.
+            let shared = pane == .wave && indicators.rsi
+            let limit = shared ? initial + other - paneMinimum : paneBudget - other
+            let height = min(limit, max(paneMinimum, initial - dy))
+            port.paneHeights[pane] = height / bottom
+            if shared { port.paneHeights[.rsi] = (initial + other - height) / bottom }
+            hover(nil)
+        case .pan(let movesPrice, let pane):
+            if let pane, dy != 0 {
+                var current = scale(pane)
+                current.center += dy * current.span / (pane == .wave ? waveHeight : rsiHeight)
+                port.paneScales[pane] = current
+            } else if movesPrice {
+                // Capture the scale before moving in time, so new highs/lows cannot move the grab point.
+                let indices = index(0)...index(right)
+                let fit = port.pinnedPrices ?? fittedPrices(indices, levels: visibleLevels(indices))
+                port.panPrice(by: dy / priceHeight, fit: fit)
+            }
+            pan(dx, to: point)
+            self.drag?.point = point
+        }
+        cursorUpdate(with: event)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        defer { cursorUpdate(with: event) }
+        if var move = exitDrag {
+            exitDrag = nil
+            needsDisplay = true
+            move.point = convert(event.locationInWindow, from: nil)
+            guard let practice, visibleRect.contains(move.point), move.scale.area == drawing.scale?.area,
+                  move.subject == account.editable else { return }
+            exitNotice = move.finish(in: practice, at: Int(Date.now.timeIntervalSince1970), broker: paperChart)
+            if let exitNotice {
+                Task { [weak self] in
+                    try? await Task.sleep(for: .seconds(3))
+                    guard self?.exitNotice == exitNotice else { return }
+                    self?.exitNotice = nil
+                    self?.needsDisplay = true
+                }
+            }
+            return
+        }
+        if drawing.busy {
+            drawing.up(convert(event.locationInWindow, from: nil), snap: event.modifierFlags.contains(.command))
+            needsDisplay = true
+            return
+        }
+        if let drag, case .pan(_, nil) = drag.mode, !drag.moved, simulation != nil {
+            let hit = trade(at: drag.point)
+            selectedTrade = hit?.position.entry == selectedTrade?.position.entry ? nil : hit
+            hover(nil)
+        }
+        drag = nil
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        activate?()
+        return drawing.menu(at: convert(event.locationInWindow, from: nil))
+    }
+
+    override func keyDown(with event: NSEvent) {
+        switch event.keyCode {
+        case 53: cancelOperation(nil)
+        case 51, 117: if exitDrag == nil { drawing.deleteSelection() }
+        default: super.keyDown(with: event)
+        }
+    }
+
+    override func cancelOperation(_ sender: Any?) {
+        if exitDrag != nil {
+            exitDrag = nil
+            needsDisplay = true
+            restoreCursor()
+        } else { drawing.cancel() }
+    }
+
+    private func trade(at point: CGPoint) -> HullSimulation.Trade? {
+        guard simulation != nil, point.x < right, point.y >= priceTop, point.y <= priceTop + priceHeight else { return nil }
+        var best: HullSimulation.Trade?
+        var distance: CGFloat = 10
+        for mark in tradeMarks {
+            let d = mark.distance(to: point)
+            if d <= distance {
+                distance = d
+                best = mark.trade
+            }
+        }
+        return best
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        if overview != nil && event.modifierFlags.contains(.option) {
+            super.scrollWheel(with: event)
+            return
+        }
+        activate?()
+        scroll(at: convert(event.locationInWindow, from: nil), dx: event.scrollingDeltaX,
+               dy: event.scrollingDeltaY, precise: event.hasPreciseScrollingDeltas)
+    }
+
+    func scroll(at point: CGPoint, dx: CGFloat, dy: CGFloat, precise: Bool) {
+        guard exitDrag == nil, point.y < chartBottom else { return }
+        let sideways = abs(dx) > abs(dy)
+        if sideways && point.y < bottom && point.x < right {
+            pan(dx * (precise ? 1 : 12), to: point)
+        } else {
+            let delta = point.y >= bottom && sideways ? dx : dy
+            zoom(exp(delta * (precise ? 0.008 : 0.1)), at: point)
+            hover(point)
+        }
+    }
+
+    override func magnify(with event: NSEvent) {
+        guard exitDrag == nil else { return }
+        activate?()
+        let point = convert(event.locationInWindow, from: nil)
+        zoom(1 + event.magnification, at: point)
+        hover(point)
+    }
+
+    private func zoom(_ factor: CGFloat, at point: CGPoint) {
+        if point.x >= right, let pane = pane(at: point) {
+            let anchor = min(1, max(0, paneFraction(point.y, in: pane)))
+            port.paneScales[pane] = scale(pane).zoomed(by: factor, at: anchor, fit: fit(pane))
+        } else if priceAxis.contains(point) {
+            port.zoomPrice(factor: factor, fromTop: (point.y - priceTop) / priceHeight)
+            timeline?.navigate(from: self)
+        } else if point.x < right || point.y >= bottom {
+            zoom(factor, at: point.x)
+        }
+    }
+
+    private func hover(_ point: CGPoint?) {
+        pointer = point.flatMap { $0.x >= 0 && $0.y >= legendHeight && $0.x <= right && $0.y < bottom && !data.isEmpty ? $0 : nil }
+        if let timeline {
+            let slot = pointer.map { columnAt($0.x) } ?? -1
+            timeline.hover(timeline.times.indices.contains(slot) ? timeline.times[slot] : nil, from: self)
+        }
+        let detail = hasWave ? hoveredIndex.flatMap { wavePoints[$0]?.details } : nil
+        if toolTip != detail { toolTip = detail }
+        inspect?(hoveredIndex.map { data[$0] })
+        needsDisplay = true
+    }
+
+    func pan(_ distance: CGFloat, to point: CGPoint? = nil) {
+        port.offset = offset + distance / port.spacing
+        port.offset = offset
+        timeline?.navigate(from: self, older: distance > 0)
+        hover(point ?? pointer)
+        if distance > 0 { prefetchIfNeeded() }
+    }
+
+    func zoom(_ factor: CGFloat, at x: CGFloat? = nil) {
+        port.offset = offset
+        let distance = x.map { max(0, latestX - $0) } ?? max(0, -port.offset * port.spacing)
+        if overview != nil, right > 0 {
+            port.zoom(factor: factor, fromRight: distance + port.spacing / 2, limits: (right / 400)...(right / 8))
+            port.tileBars = right / port.spacing
+        } else {
+            port.zoom(factor: factor, fromRight: distance)
+        }
+        port.offset = offset
+        timeline?.navigate(from: self, older: factor < 1)
+        hover(pointer)
+        if factor < 1 { prefetchIfNeeded() }
+    }
+
+    private func prefetchIfNeeded() {
+        guard timeline == nil, right > 0 else { return }
+        let visible = latestX / port.spacing
+        let remaining = CGFloat(data.count) - offset - visible
+        if remaining <= max(12, visible / 4) { requestOlder?(Int(ceil(visible + offset)) + 1) }
+    }
+
+    func reset() {
+        drag = nil
+        exitDrag = nil
+        selectedTrade = nil
+        port = Viewport(spacing: Viewport.initialSpacing(interval, compact: compact))
+        timeline?.navigate(from: self)
+        hover(nil)
+    }
+
+    func revealAccountTrade(_ fill: BrokerFill?) {
+        pendingFill = fill
+        guard let fill, let i = fill.index(in: data, instrument: instrument, interval: interval) else {
+            if fill == nil { reset() }
+            return
+        }
+        pendingFill = nil
+        port.fitPrice()
+        port.offset = CGFloat(data.count - 1 - i) - (latestX - right / 2) / port.spacing
+        port.offset = offset
+        needsDisplay = true
+    }
+
+    func reveal(_ trade: HullSimulation.Trade) {
+        guard data.indices.contains(trade.exit) else { return }
+        selectedTrade = trade
+        port.fitPrice()
+        let middle = CGFloat(trade.position.entry + trade.exit) / 2
+        let length = CGFloat(trade.exit - trade.position.entry + 1)
+        port.spacing = min(port.spacing, max(2.5, (right - 48) / length))
+        port.offset = CGFloat(data.count - 1) - middle - (latestX - right / 2) / port.spacing
+        port.offset = offset
+        hover(nil)
+    }
+
+    private var label: NSColor { Ink.color(dark ? 0xa2adbf : 0x637084) }
+    private var grid: NSColor { Ink.color(dark ? 0x272d38 : 0xe9edf2) }
+    private var font: NSFont { .monospacedDigitSystemFont(ofSize: compact ? 10 : 11.5, weight: .medium) }
+
+    private static let countdownHeight: CGFloat = 14
+
+    private func text(_ string: String, center: CGPoint, fill: NSColor? = nil, width: CGFloat? = nil,
+                      detail: String? = nil) {
+        let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: fill == nil ? label : NSColor.white]
+        let size = (string as NSString).size(withAttributes: attributes)
+        var x = center.x
+        if let fill {
+            let w = width ?? size.width + 16
+            x = max(w / 2, min(bounds.width - w / 2, x))
+            let rect = CGRect(x: x - w / 2, y: center.y - 10.5, width: w,
+                              height: 21 + (detail == nil ? 0 : Self.countdownHeight))
+            fill.setFill()
+            NSBezierPath(roundedRect: rect, xRadius: 4, yRadius: 4).fill()
+            if let detail {
+                let style: [NSAttributedString.Key: Any] = [
+                    .font: NSFont.monospacedDigitSystemFont(ofSize: compact ? 9.5 : 10.5, weight: .medium),
+                    .foregroundColor: NSColor.white
+                ]
+                let extent = (detail as NSString).size(withAttributes: style)
+                (detail as NSString).draw(at: CGPoint(x: x - extent.width / 2,
+                                                     y: center.y + Self.countdownHeight - extent.height / 2),
+                                          withAttributes: style)
+            }
+        }
+        (string as NSString).draw(at: CGPoint(x: x - size.width / 2, y: center.y - size.height / 2),
+                                  withAttributes: attributes)
+    }
+
+    private func gridStep(_ approximate: Double) -> Double {
+        let base = pow(10, floor(log10(approximate)))
+        let step = [1.0, 2, 2.5, 5, 10].first { $0 * base >= approximate } ?? 10
+        return max(instrument.tick, ceil(step * base / instrument.tick) * instrument.tick)
+    }
+
+    func crosshairTime(_ date: Date) -> String { crossLabel.string(from: date) }
+
+    private func timeTicks(_ indices: ClosedRange<Int>) -> [(CGFloat, String)] {
+        let minDistance: CGFloat = compact ? 63 : 92
+        let minBars = Int(ceil(minDistance / port.spacing))
+        let minuteStep = [1, 2, 5, 10, 15, 30, 60, 120, 180, 240, 360, 720, 1440]
+            .first { $0 >= minBars * interval.seconds / 60 } ?? 1440
+        let tradingDays = indicators.sessions && !interval.weeklyLevels && calendar.timeZone == instrument.zone ?
+            Dictionary(uniqueKeysWithValues: (periods?.periods ?? []).map { ($0.first, $0.date) }) : [:]
+        var result: [(CGFloat, String)] = []
+        var previousWasDate = false
+        let visible = timeline == nil ? indices : max(0, columnAt(0))...max(0, min(columnCount - 1, columnAt(right)))
+        func stamp(_ i: Int) -> Int { timeline?.times[i] ?? data[i].time }
+        for i in visible {
+            let tradingDay = i > 0 ? tradingDays[i] : nil
+            let position = columnX(i) - (tradingDay == nil ? 0 : port.spacing / 2)
+            guard position > 25, position < right - 22 else { continue }
+            let date = Date(timeIntervalSince1970: Double(stamp(i)))
+            let minutes = calendar.component(.hour, from: date) * 60 + calendar.component(.minute, from: date)
+            let newDay = tradingDay != nil || (tradingDays.isEmpty && i > 0 &&
+                !calendar.isDate(date, inSameDayAs: Date(timeIntervalSince1970: Double(stamp(i - 1)))))
+            guard newDay || minutes % minuteStep < interval.seconds / 60 else { continue }
+            let useDate = !interval.isIntraday || newDay || minuteStep == 1440
+            if let last = result.last, position - last.0 < minDistance {
+                guard newDay && !previousWasDate else { continue }
+                result.removeLast()
+            }
+            result.append((position, (useDate ? dateLabel : timeLabel).string(from: tradingDay ?? date)))
+            previousWasDate = useDate
+        }
+        return result
+    }
+
+    private func fittedPrices(_ indices: ClosedRange<Int>, levels: [Level]) -> (top: Double, range: Double) {
+        let visible = data[indices]
+        var low = min(visible.map(\.low).min()!, levels.map(\.low).min() ?? .infinity)
+        var high = max(visible.map(\.high).max()!, levels.map(\.high).max() ?? -.infinity)
+        for line in priceLines {
+            for case let value? in line.values[indices] {
+                low = min(low, value)
+                high = max(high, value)
+            }
+        }
+        if let simulation {
+            for position in simulation.positions(in: indices) {
+                low = min(low, position.stop, position.hasTarget ? position.target : position.price)
+                high = max(high, position.stop, position.hasTarget ? position.target : position.price)
+            }
+        }
+        let padding = simulation != nil ? max(1.16, 1 + 64 / priceHeight)
+            : levels.isEmpty ? 1.16 : max(1.16, 1 + 38 / priceHeight)
+        let range = max(instrument.tick * 6, high - low) * padding
+        return ((high + low + range) / 2, range)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        tradeMarks.removeAll(keepingCapacity: true)
+        practiceMarks.removeAll(keepingCapacity: true)
+        exitHandles.removeAll()
+        Ink.surface(dark).setFill()
+        bounds.fill()
+        guard right > 40, bottom > 60, !data.isEmpty, columnCount > 0, let cg = NSGraphicsContext.current?.cgContext else {
+            exitDrag = nil
+            drawing.scale = nil
+            return
+        }
+        if let overview { port.spacing = right / (port.tileBars ?? CGFloat(overview.bars)) }
+        let first = index(0), last = index(right)
+        let end = timeline != nil && x(last) > right + port.spacing / 2 ? last - 1 : last
+        let indices = first...max(first, end)
+        let levels = visibleLevels(indices)
+        let plans = drawing.plans
+        let focus = overview == nil ? drawing.focusedPlan(plans, from: data[indices.lowerBound].time,
+                                                          through: data[indices.upperBound].time) : nil
+        if overview != nil || priceBottom - indicatorHeight < 72 { planHeight = 0 }
+        else if focus != nil || drawing.tool?.isPlan == true { planHeight = bounds.width < 760 && priceBottom > 170 ? 43 : 26 }
+        else { planHeight = 0 }
+        let height = priceHeight
+        let area = CGRect(x: 0, y: priceTop, width: right, height: height)
+        if let exitDrag, exitDrag.scale.area != area || !drawing.editable { self.exitDrag = nil }
+        let fit = port.pinnedPrices ?? fittedPrices(indices, levels: levels)
+        let range = exitDrag?.scale.range ?? fit.range * port.priceSpan
+        let top = exitDrag?.scale.top ?? fit.top - fit.range * port.priceOffset
+        let axis = (bounds.width + right) / 2
+        let scale = window?.backingScaleFactor ?? 2
+        func snap(_ v: CGFloat) -> CGFloat { (v * scale).rounded() / scale }
+        func y(_ p: Double) -> CGFloat { snap(priceTop + (top - p) / range * height) }
+        func line(_ from: CGPoint, _ to: CGPoint, _ color: NSColor, dashed: Bool = false) {
+            cg.setStrokeColor(color.cgColor)
+            cg.setLineWidth(dashed ? 1 : 1 / scale)
+            cg.setLineDash(phase: 0, lengths: dashed ? [4, 3] : [])
+            cg.move(to: from)
+            cg.addLine(to: to)
+            cg.strokePath()
+        }
+        let current = price ?? data.last!.close
+        let priceY = y(current)
+        let showPrice = priceY >= priceTop && priceY <= priceBottom
+        let inspecting = timeline?.cursorColumn != nil
+        let inspectedY = inspecting ? hoveredIndex.map { min(priceBottom - 11, max(priceTop + 11, y(data[$0].close))) } : nil
+        let cursorY = timeline == nil ? pointer.map { min(bottom - 11, max(11, $0.y)) } : inspectedY
+        let timer = height >= 22 + Self.countdownHeight ? countdown : nil
+        let extra = timer == nil ? 0 : Self.countdownHeight
+        let badgeY = min(priceBottom - 11 - extra, max(priceTop + 11, priceY))
+        let showBadge = (showPrice || overview != nil) &&
+            (cursorY.map { $0 < badgeY - 22 || $0 > badgeY + extra + 22 } ?? true)
+        if indicators.sessions { drawSessions(cg) }
+        if let trade = visibleTrade {
+            let left = max(0, x(trade.position.entry) - port.spacing / 2)
+            let end = min(right, x(trade.exit) + port.spacing / 2)
+            cg.setFillColor(entryColor.withAlphaComponent(dark ? 0.13 : 0.08).cgColor)
+            cg.fill(CGRect(x: left, y: priceTop, width: end - left, height: height))
+        }
+        let step = gridStep(range / max(2, height / (overview != nil ? 24 : compact ? 44 : 54)))
+        for value in stride(from: floor(top / step) * step, through: top - range, by: -step) {
+            let pos = y(value)
+            if pos < priceTop + 9 || pos > priceTop + height - 8 { continue }
+            line(CGPoint(x: 0, y: pos), CGPoint(x: right, y: pos), grid)
+            if (!showBadge || pos < badgeY - 20 || pos > badgeY + extra + 20) && (cursorY.map { abs(pos - $0) > 18 } ?? true) {
+                text(priceText(value), center: CGPoint(x: axis, y: pos))
+            }
+        }
+        for (pos, title) in timeTicks(indices) {
+            line(CGPoint(x: snap(pos), y: priceTop), CGPoint(x: snap(pos), y: bottom), grid)
+            if !inspecting { text(title, center: CGPoint(x: pos, y: (chartBottom + bottom) / 2)) }
+        }
+        if overview == nil && interval != .month && data.last?.mesExpiry != nil {
+            let color = Ink.color(dark ? 0x9ec5ff : 0x2257a8)
+            for i in indices where i > 0 && data[i].mesExpiry != data[i - 1].mesExpiry {
+                guard let expiry = data[i].mesExpiry else { continue }
+                let px = snap(x(i) - port.spacing / 2)
+                guard px >= 0, px < right else { continue }
+                line(CGPoint(x: px, y: priceTop), CGPoint(x: px, y: priceBottom),
+                     color.withAlphaComponent(0.8), dashed: true)
+                caption("↻ " + MESRoll.symbol(expiry), x: px + 5, y: priceTop + 3, color: color, limit: right)
+            }
+        }
+        line(CGPoint(x: right, y: legendHeight), CGPoint(x: right, y: bottom), grid)
+        line(CGPoint(x: 0, y: bottom), CGPoint(x: right, y: bottom), grid)
+
+        let drawingScale = DrawingScale(area: area, bars: data, lastX: columnX(columnCount - 1), spacing: port.spacing,
+                                        top: top, range: range, interval: interval, instrument: instrument,
+                                        sharedTimes: timeline?.times)
+        cg.saveGState()
+        cg.clip(to: area)
+        for trade in account.practiceTrades {
+            if let mark = PracticeMark(trade, scale: drawingScale, indices: indices) {
+                practiceMarks.append(mark)
+                mark.range.paint(cg, dark: dark)
+            }
+        }
+        if let simulation {
+            func shade(_ p: HullSimulation.Position, until end: Int, at price: Double) {
+                TradeRange(start: CGPoint(x: x(p.entry), y: y(p.price)), end: CGPoint(x: x(end), y: y(price)),
+                           stopY: y(p.stop), targetY: p.hasTarget ? y(p.target) : nil, spacing: port.spacing)
+                    .paint(cg, dark: dark)
+            }
+            for trade in simulation.trades where trade.position.entry <= last && trade.exit >= first {
+                shade(trade.position, until: trade.exit, at: trade.price)
+            }
+            if let open = simulation.open { shade(open, until: data.count - 1, at: current) }
+        }
+        cg.restoreGState()
+        var active: (PlanShape, PlanEvaluation)?
+        for item in plans {
+            guard let shape = PlanShape(item, scale: drawingScale) else { continue }
+            let selected = focus?.id == item.id
+            let result = selected ? PlanEvaluation(item, totals: shape.totals, scale: drawingScale) : nil
+            shape.background(cg, dark: dark, scale: drawingScale, result: result)
+            if let result { active = (shape, result) }
+        }
+
+        cg.saveGState()
+        cg.setShouldAntialias(false)
+        cg.clip(to: CGRect(x: 0, y: priceTop, width: right, height: height))
+        let width = max(1, snap(port.spacing * 0.71))
+        let up = Ink.up(dark), down = Ink.down(dark)
+        let volumeHeight = height * CGFloat(indicators.volumeSettings.heightPercent(compact: compact)) / 100
+        let volumeOpacity = CGFloat(indicators.volumeSettings.opacityPercent(dark: dark)) / 100
+        let volumeScale = indicators.volume && volumeOpacity > 0
+            ? volumeHeight / max(1, data[indices].lazy.map(\.volume).max()!) : 0
+        for i in indices {
+            let bar = data[i]
+            let px = snap(x(i))
+            let color = bar.close >= bar.open ? up : down
+            let bodyY = min(y(bar.open), y(bar.close))
+            let bodyHeight = max(1, abs(y(bar.open) - y(bar.close)))
+            let left = snap(px - width / 2)
+            if volumeScale > 0 && bar.volume > 0 {
+                let vol = max(1, snap(bar.volume * volumeScale))
+                cg.setFillColor(color.withAlphaComponent(volumeOpacity).cgColor)
+                cg.fill(CGRect(x: left, y: priceBottom - vol, width: width, height: vol))
+            }
+            if overview?.line == true { continue }
+            cg.setFillColor(color.cgColor)
+            cg.fill(CGRect(x: snap(px - 0.5), y: y(bar.high), width: 1, height: max(1, y(bar.low) - y(bar.high))))
+            cg.fill(CGRect(x: left, y: bodyY, width: width, height: bodyHeight))
+        }
+        cg.restoreGState()
+        if overview?.line == true {
+            cg.saveGState()
+            cg.clip(to: area)
+            cg.setStrokeColor(Ink.color(dark ? 0x7ab5ff : 0x186cbe).cgColor)
+            cg.setLineWidth(1.6)
+            cg.setLineDash(phase: 0, lengths: [])
+            for i in indices {
+                let point = CGPoint(x: x(i), y: y(data[i].close))
+                if i == first || gap(before: i) { cg.move(to: point) }
+                else { cg.addLine(to: point) }
+                if (i == first || gap(before: i)) && (i == indices.upperBound || gap(before: i + 1)) {
+                    cg.setFillColor(Ink.color(dark ? 0x7ab5ff : 0x186cbe).cgColor)
+                    cg.fillEllipse(in: CGRect(x: point.x - 1.5, y: point.y - 1.5, width: 3, height: 3))
+                }
+            }
+            cg.strokePath()
+            cg.restoreGState()
+        }
+        if !priceLines.isEmpty || simulation != nil {
+            drawPriceLines(cg, indices: indices, height: height) { priceTop + (top - $0) / range * height }
+        }
+        if showPrice || overview != nil {
+            let badge = Ink.color(current >= data.last!.open ? 0x007763 : 0xc13249)
+            if showPrice {
+                let color = current >= data.last!.open ? up : down
+                line(CGPoint(x: 0, y: priceY), CGPoint(x: right, y: priceY), color.withAlphaComponent(0.75), dashed: true)
+            } else if showBadge {
+                let dy: CGFloat = priceY < priceTop ? -4 : 4
+                cg.setFillColor(badge.cgColor)
+                cg.addLines(between: [CGPoint(x: right - 11, y: badgeY - dy), CGPoint(x: right - 6, y: badgeY + dy),
+                                      CGPoint(x: right - 1, y: badgeY - dy)])
+                cg.fillPath()
+            }
+            if showBadge {
+                text(priceText(current), center: CGPoint(x: axis, y: badgeY), fill: badge,
+                     width: bounds.width - right - 5, detail: timer)
+            }
+        }
+        for level in levels {
+            drawLevel(cg, level, high: true, y: y(level.high))
+            drawLevel(cg, level, high: false, y: y(level.low))
+        }
+        if let (shape, result) = active {
+            let stamp = result.lastIndex.map { Date(timeIntervalSince1970: Double(data[$0].time)) }
+            let time = stamp.map { !interval.isIntraday ? dateLabel.string(from: $0) :
+                dateLabel.string(from: $0) + " " + timeLabel.string(from: $0) } ?? ""
+            shape.drawResult(cg, result: result, scale: drawingScale, dark: dark, time: time,
+                             strip: CGRect(x: 0, y: indicatorHeight, width: bounds.width, height: planHeight))
+        }
+        drawing.draw(cg, scale: drawingScale, compact: compact, dark: dark, overview: overview != nil)
+        exitHandles = account.draw(in: cg, scale: drawingScale, indices: indices, dark: dark, hovered: hoveredIndex,
+                                   zone: calendar.timeZone, trades: &practiceMarks, moving: exitDrag?.price == nil ? nil : exitDrag?.handle.exit)
+        if indicators.rsi { drawRSI(cg, indices: indices) }
+        if hasWave { drawWave(cg, indices: indices, yPrice: y) }
+        if let timeline, let slot = timeline.cursorColumn {
+            let px = columnX(slot)
+            let cross = Ink.color(dark ? 0x505c72 : 0x38435a)
+            let date = Date(timeIntervalSince1970: Double(timeline.times[slot]))
+            let stamp = dateLabel.string(from: date) + (!interval.isIntraday ? "" : "  " + timeLabel.string(from: date))
+            line(CGPoint(x: px, y: priceTop), CGPoint(x: px, y: bottom), label, dashed: true)
+            if let i = hoveredIndex, let inspectedY {
+                let py = y(data[i].close)
+                if priceTop...priceBottom ~= py {
+                    line(CGPoint(x: 0, y: py), CGPoint(x: right, y: py), label, dashed: true)
+                    cg.setFillColor(cross.cgColor)
+                    cg.fillEllipse(in: CGRect(x: px - 3.5, y: py - 3.5, width: 7, height: 7))
+                }
+                text(priceText(data[i].close), center: CGPoint(x: axis, y: inspectedY),
+                     fill: cross, width: bounds.width - right - 5)
+            }
+            text(stamp + (hoveredIndex == nil ? " · No bar" : ""),
+                 center: CGPoint(x: px, y: (bottom + chartBottom) / 2), fill: cross)
+        } else if let point = pointer {
+            let px = hoveredIndex.map(x) ?? point.x
+            let cross = Ink.color(dark ? 0x505c72 : 0x38435a)
+            let stroke = dark ? label : cross.withAlphaComponent(0.68)
+            line(CGPoint(x: px, y: legendHeight), CGPoint(x: px, y: bottom), stroke, dashed: true)
+            line(CGPoint(x: 0, y: point.y), CGPoint(x: right, y: point.y), stroke, dashed: true)
+            if let i = hoveredIndex {
+                let date = Date(timeIntervalSince1970: Double(data[i].time))
+                let sessions = indicators.sessions ? periods?.spans.filter {
+                    $0.start < Double(i) + 0.5 && $0.end > Double(i) - 0.5
+                }.map { $0.session.label(for: instrument) } ?? [] : []
+                var contract = data[i].mesExpiry.map { "  ·  " + MESRoll.symbol($0) } ?? ""
+                if let first = data[i].openingExpiry(interval), let last = data[i].mesExpiry, first != last {
+                    contract = "  ·  \(MESRoll.symbol(first)) → \(MESRoll.symbol(last))"
+                }
+                let stamp = overview != nil ? dateLabel.string(from: date) + (!interval.isIntraday ? "" : "  " + timeLabel.string(from: date))
+                    : crosshairTime(date) + contract + (sessions.isEmpty ? "" : "  ·  " + sessions.joined(separator: " → "))
+                text(stamp, center: CGPoint(x: px, y: (bottom + chartBottom) / 2), fill: cross)
+            }
+            let value: String
+            if let pane = pane(at: point) {
+                value = priceText(self.scale(pane).value(at: paneFraction(point.y, in: pane)))
+            } else {
+                value = priceText(top - range * (point.y - priceTop) / height)
+            }
+            text(value, center: CGPoint(x: axis, y: min(bottom - 11, max(11, point.y))),
+                 fill: cross, width: bounds.width - right - 5)
+        }
+        if let simulation { drawSimulation(simulation, cg, indices: indices, y: y) }
+        if indicatorHeight > 0 { drawLegend(cg, selected: hoveredIndex ?? data.count - 1) }
+        if let pointer, exitDrag == nil, drawing.tool == nil {
+            for mark in practiceMarks.reversed() {
+                if mark.inspect(pointer, area: area, dark: dark, zone: calendar.timeZone, cg: cg) { break }
+            }
+        }
+        if let move = exitDrag, let practice,
+           let preview = move.preview(in: practice, at: Int(Date.now.timeIntervalSince1970), broker: paperChart) {
+            let tint = Ink.color(preview.quote == nil ? 0x965300 : move.handle.exit == .target ? 0x00715f : 0xbc2344)
+            let py = y(preview.price)
+            let tagY = min(area.maxY - 11, max(area.minY + 11, py))
+            let stroke = dark ? tint.blended(withFraction: 0.48, of: .white) ?? tint : tint
+            line(CGPoint(x: 0, y: py), CGPoint(x: right, y: py), stroke, dashed: true)
+            let tag = "\(move.handle.exit.rawValue)  \(priceText(preview.price))  ·  \(preview.detail)"
+            text(tag, center: CGPoint(x: 0, y: tagY), fill: tint)
+            text(priceText(preview.price), center: CGPoint(x: axis, y: tagY), fill: tint, width: bounds.width - right - 5)
+        } else if let exitNotice {
+            text("Exit unchanged  ·  " + exitNotice, center: CGPoint(x: right / 2, y: priceTop + 14),
+                 fill: Ink.color(0x965300))
+        }
+    }
+}
+
+private extension CandlePlot {
+    struct Level {
+        let start, end: CGFloat
+        let high, low: Double
+    }
+
+    func visibleLevels(_ indices: ClosedRange<Int>) -> [Level] {
+        guard indicators.highLow, let groups = periods?.periods else { return [] }
+        return groups.indices.compactMap { i in
+            let period = groups[i]
+            let next = i + 1 < groups.count ? groups[i + 1].first : data.count
+            guard period.first <= indices.upperBound, next > indices.lowerBound,
+                  let prices = levelPrices[period.date] else { return nil }
+            return Level(start: max(0, x(period.first) - port.spacing / 2),
+                         end: min(right, x(next) - port.spacing / 2),
+                         high: prices.high, low: prices.low)
+        }
+    }
+
+    var captionFont: NSFont { .monospacedDigitSystemFont(ofSize: compact ? 9 : 11, weight: .semibold) }
+
+    func caption(_ title: String, x: CGFloat, y: CGFloat, color: NSColor, limit: CGFloat? = nil) {
+        let attributes: [NSAttributedString.Key: Any] = [.font: captionFont, .foregroundColor: color]
+        let origin = CGPoint(x: x, y: y)
+        if let limit {
+            let size = (title as NSString).size(withAttributes: attributes)
+            guard x + size.width + 5 <= limit else { return }
+            // Keep the live price line and grid from crossing the level text.
+            let rect = CGRect(origin: origin, size: size).insetBy(dx: -3, dy: 0)
+            Ink.surface(dark).withAlphaComponent(0.9).setFill()
+            NSBezierPath(roundedRect: rect, xRadius: 3, yRadius: 3).fill()
+        }
+        (title as NSString).draw(at: origin, withAttributes: attributes)
+    }
+
+    func drawLevel(_ cg: CGContext, _ level: Level, high: Bool, y: CGFloat) {
+        guard y >= priceTop, y <= priceTop + priceHeight else { return }
+        let color = high ? Ink.up(dark) : Ink.down(dark)
+        cg.saveGState()
+        cg.setLineWidth(1)
+        cg.setLineDash(phase: 0, lengths: [7, 3])
+        cg.setStrokeColor(color.withAlphaComponent(0.85).cgColor)
+        cg.move(to: CGPoint(x: level.start, y: y))
+        cg.addLine(to: CGPoint(x: level.end, y: y))
+        cg.strokePath()
+        cg.restoreGState()
+        let room = high ? y - priceTop : priceTop + priceHeight - y
+        guard level.end - level.start > 36, room >= (compact ? 12 : 15) else { return }
+        let title = high ? "H  \(priceText(level.high))" : "L  \(priceText(level.low))"
+        caption(title, x: level.start + 6, y: high ? y - (compact ? 12 : 15) : y + 1, color: color, limit: level.end)
+    }
+
+    func drawSessions(_ cg: CGContext) {
+        guard let periods else { return }
+        cg.saveGState()
+        cg.setLineDash(phase: 0, lengths: [])
+        for span in periods.spans {
+            let from = x(0) + span.start * port.spacing
+            let start = max(0, from), end = min(right, x(0) + span.end * port.spacing)
+            guard end > start else { continue }
+            let color: NSColor = switch span.session {
+            case .pre: Ink.color(dark ? 0xf3b450 : 0xb57008)
+            case .regular: Ink.color(dark ? 0x55c5a1 : 0x148357)
+            case .post: Ink.color(dark ? 0x7db5fc : 0x3479cc)
+            case .overnight: label
+            }
+            cg.setFillColor(color.withAlphaComponent(dark ? 0.065 : 0.04).cgColor)
+            cg.fill(CGRect(x: start, y: legendHeight, width: end - start, height: priceBottom - legendHeight))
+            cg.setFillColor(color.withAlphaComponent(0.13).cgColor)
+            cg.fill(CGRect(x: start, y: legendHeight, width: end - start, height: priceTop - legendHeight))
+            if from > 0 && span.start > -0.5 {
+                cg.setFillColor(color.withAlphaComponent(0.52).cgColor)
+                cg.fill(CGRect(x: from, y: legendHeight, width: 1, height: priceBottom - legendHeight))
+            }
+            if end - start > (compact ? 66 : 82) {
+                caption(span.session.label(for: instrument), x: start + 7, y: legendHeight + (compact ? 2 : 3), color: color)
+            } else if end - start >= (compact ? 32 : 39) {
+                caption(span.session.label(for: instrument, short: true), x: start + 4, y: legendHeight + (compact ? 2 : 3), color: color)
+            }
+        }
+        let divider = Ink.color(dark ? 0xb3a7ff : 0x6552bf)
+        for period in periods.periods where period.first > 0 {
+            let pos = x(period.first) - port.spacing / 2
+            guard pos >= 0 && pos < right else { continue }
+            let weekly = interval.weeklyLevels
+            let width: CGFloat = weekly ? 1 : 1.5
+            cg.setFillColor(divider.withAlphaComponent(weekly ? 0.32 : 0.75).cgColor)
+            cg.fill(CGRect(x: pos - width / 2, y: legendHeight, width: width, height: priceBottom - legendHeight))
+        }
+        cg.restoreGState()
+    }
+
+    func drawLegend(_ cg: CGContext, selected: Int) {
+        func width(_ title: String) -> CGFloat { (title as NSString).size(withAttributes: [.font: captionFont]).width }
+        if let simulation {
+            let marked = pointer.flatMap { point in tradeMarks.first { $0.badge.contains(point) }?.trade }
+            let trade = marked ?? hoveredIndex.flatMap { hover in
+                simulation.trades.first { ($0.position.entry - 1 ... $0.exit).contains(hover) }
+            }
+            if let p = trade?.position ?? simulation.open, trade != nil || (hoveredIndex ?? -2) >= p.entry - 1 {
+                let outcome = trade.map { "\($0.reason.rawValue) \(priceText($0.price)) · \(pointsLabel($0)) \(instrument.isFuture ? "pt" : "$/share") gross" } ?? "Open"
+                let levels = TradeRange.levels(entry: p.price, stop: p.stop, target: p.hasTarget ? p.target : nil)
+                let title = "SIM   \(p.side.rawValue) \(priceText(p.price))   ·   \(levels)   ·   \(outcome)"
+                let short = "SIM   \(p.side.rawValue)   ·   \(levels)"
+                caption(width(title) + 32 <= bounds.width ? title : short, x: compact ? 7 : 20, y: compact ? 2 : 4,
+                        color: Ink.color(dark ? 0xdcd6ff : 0x4d409c))
+                return
+            }
+            if compact, visibleTrade == nil, let mark = tradeMarks.last, mark.badge.isNull {
+                let trade = mark.trade
+                let prices = "\(priceText(trade.position.price)) → \(priceText(trade.price))"
+                let unit = instrument.isFuture ? "pt" : "/sh"
+                caption("SIM   \(trade.position.side.rawValue) \(prices)   ·   \(pointsLabel(trade)) \(unit)",
+                        x: 7, y: 2, color: Ink.color(dark ? 0xdcd6ff : 0x4d409c), limit: bounds.width)
+                return
+            }
+        }
+        let labels = priceLines.map { line in
+            if interval.isIntraday, let hours = line.session, hours != chartHours { return "\(line.title) \(hours.short)" }
+            return line.title
+        }
+        let titles = zip(priceLines, labels).map { line, name in
+            let value = line.values[selected].map(priceText) ?? "—"
+            if compact {
+                return name.replacingOccurrences(of: " ", with: "") + " " + value.replacingOccurrences(of: ",", with: "")
+            }
+            return "\(name)  \(value)"
+        }
+        let gap: CGFloat = compact ? 16 : 34
+        var left: CGFloat = compact ? 7 : 20
+        let showValues = left + titles.reduce(0) { $0 + width($1) + gap } <= bounds.width
+        for (i, line) in priceLines.enumerated() {
+            let color = Ink.overlay(line.color(at: selected), dark: dark)
+            let title = showValues ? titles[i] : labels[i]
+            let advance = width(title) + gap
+            if showValues || left + advance + (i == priceLines.count - 1 ? 0 : 24) <= bounds.width {
+                cg.setFillColor(color.cgColor)
+                cg.fill(CGRect(x: left, y: indicatorHeight / 2 - 1, width: compact ? 6 : 9, height: 2.5))
+                caption(title, x: left + (compact ? 9 : 13), y: compact ? 2 : 4, color: label)
+                left += advance
+            } else {
+                caption("+\(priceLines.count - i)", x: left, y: compact ? 2 : 4, color: label)
+                break
+            }
+        }
+    }
+
+    func drawPriceLines(_ cg: CGContext, indices: ClosedRange<Int>, height: CGFloat, y: (Double) -> CGFloat) {
+        let selected = hoveredIndex ?? data.count - 1
+        let start = max(0, indices.lowerBound - 1)
+        let end = min(data.count - 1, indices.upperBound + 1)
+        cg.saveGState()
+        cg.clip(to: CGRect(x: 0, y: priceTop, width: right, height: height))
+        cg.setLineJoin(.round)
+        cg.setLineDash(phase: 0, lengths: [])
+        for line in priceLines {
+            let color = Ink.overlay(line.color(at: selected), dark: dark)
+            var stroke = line.color(at: start)
+            cg.setStrokeColor(Ink.overlay(stroke, dark: dark).cgColor)
+            cg.setLineWidth(line.risingColor == nil ? (compact ? 1.2 : 1.6) : 2)
+            cg.setFillColor(color.cgColor)
+            var drawing = false
+            for j in start...end {
+                guard let price = line.values[j] else { drawing = false; continue }
+                let p = CGPoint(x: x(j), y: y(price))
+                if !drawing || line.breaks.contains(j) || gap(before: j) {
+                    cg.move(to: p)
+                    if j == data.count - 1 || line.breaks.contains(j + 1) {
+                        cg.fillEllipse(in: CGRect(x: p.x - 1.5, y: p.y - 1.5, width: 3, height: 3))
+                    }
+                } else {
+                    if line.risingColor != nil, line.color(at: j) != stroke {
+                        let previous = cg.currentPointOfPath
+                        cg.strokePath()
+                        stroke = line.color(at: j)
+                        cg.setStrokeColor(Ink.overlay(stroke, dark: dark).cgColor)
+                        cg.move(to: previous)
+                    }
+                    cg.addLine(to: p)
+                }
+                drawing = true
+            }
+            cg.strokePath()
+            if let selected = hoveredIndex, let price = line.values[selected] {
+                cg.fillEllipse(in: CGRect(x: x(selected) - 2.5, y: y(price) - 2.5, width: 5, height: 5))
+            }
+        }
+        cg.restoreGState()
+    }
+
+    func pointsLabel(_ trade: HullSimulation.Trade) -> String {
+        let value = trade.points
+        let amount = value.rounded() == value ? String(Int(value)) : priceText(value)
+        return (value > 0 ? "+" : "") + amount
+    }
+
+    var entryColor: NSColor { Ink.color(dark ? 0x8bb9ff : 0x1d55b8) }
+
+    func drawSimulation(_ replay: HullSimulation, _ cg: CGContext, indices: ClosedRange<Int>, y: (Double) -> CGFloat) {
+        cg.saveGState()
+        let area = CGRect(x: 0, y: priceTop, width: right, height: priceHeight)
+        cg.clip(to: area)
+        cg.setLineJoin(.round)
+        let gain = Ink.color(dark ? 0x34dbaf : 0x008869)
+        let loss = Ink.color(dark ? 0xff778d : 0xcd304b)
+        let surface = Ink.surface(dark)
+        let ink = Ink.color(dark ? 0xecf1f8 : 0x17202c)
+        let blue = entryColor
+        let selected = visibleTrade?.position.entry
+        var occupied = [CGRect]()
+        func result(_ trade: HullSimulation.Trade) -> NSColor {
+            trade.points == 0 ? label : trade.points > 0 ? gain : loss
+        }
+        func line(_ a: CGPoint, _ b: CGPoint, _ color: NSColor, _ width: CGFloat, dash: [CGFloat] = []) {
+            cg.setStrokeColor(color.cgColor)
+            cg.setLineDash(phase: 0, lengths: dash)
+            cg.setLineWidth(width)
+            cg.move(to: a)
+            cg.addLine(to: b)
+            cg.strokePath()
+        }
+        func marker(_ point: CGPoint, color: NSColor, direction: Double) {
+            let px = point.x, py = point.y
+            if direction == 0 {
+                cg.move(to: CGPoint(x: px, y: py - 7))
+                cg.addLine(to: CGPoint(x: px + 7, y: py))
+                cg.addLine(to: CGPoint(x: px, y: py + 7))
+                cg.addLine(to: CGPoint(x: px - 7, y: py))
+            } else {
+                cg.move(to: CGPoint(x: px, y: py - direction * 6))
+                cg.addLine(to: CGPoint(x: px + 7, y: py + direction * 6))
+                cg.addLine(to: CGPoint(x: px - 7, y: py + direction * 6))
+            }
+            cg.closePath()
+            cg.setLineWidth(1.7)
+            cg.setLineDash(phase: 0, lengths: [])
+            cg.setFillColor(color.cgColor)
+            cg.setStrokeColor(surface.cgColor)
+            cg.drawPath(using: .fillStroke)
+        }
+        func write(_ value: String, _ px: CGFloat, _ py: CGFloat, _ color: NSColor,
+                   size: CGFloat = 11, trailing: Bool = false) {
+            let attributes: [NSAttributedString.Key: Any] = [
+                .font: NSFont.monospacedDigitSystemFont(ofSize: size, weight: .semibold), .foregroundColor: color
+            ]
+            let string = value as NSString
+            let left = trailing ? px - string.size(withAttributes: attributes).width : px
+            string.draw(at: CGPoint(x: left.rounded(), y: py.rounded()), withAttributes: attributes)
+        }
+        func background(_ box: CGRect, _ color: NSColor) {
+            let path = NSBezierPath(roundedRect: box, xRadius: 6, yRadius: 6)
+            surface.setFill()
+            path.fill()
+            color.withAlphaComponent(dark ? 0.15 : 0.08).setFill()
+            path.fill()
+            color.withAlphaComponent(0.35).setStroke()
+            path.lineWidth = 1
+            path.stroke()
+        }
+
+        // Reserve all pins before placing a single summary per trade in free space.
+        for trade in replay.trades where trade.position.entry <= indices.upperBound && trade.exit >= indices.lowerBound {
+            let mark = TradeMark(trade: trade, entry: CGPoint(x: x(trade.position.entry), y: y(trade.position.price)),
+                                 exit: CGPoint(x: x(trade.exit), y: y(trade.price)))
+            tradeMarks.append(mark)
+            for pin in [mark.entryPin, mark.exitPin] {
+                occupied.append(CGRect(x: pin.x - 9, y: pin.y - 9, width: 18, height: 18))
+            }
+        }
+        func badge(_ title: String, at pin: CGPoint, outcome: String = "", color: NSColor) -> CGRect {
+            guard area.contains(pin) else { return .null }
+            let font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
+            let w = ceil(((title + outcome) as NSString).size(withAttributes: [.font: font]).width) + 26
+            let left = min(max(3, pin.x - w / 2), right - w - 3)
+            let bars = data[index(left)...index(left + w)]
+            let above = min(pin.y - 16, y(bars.map(\.high).max()!) - 6) - 21
+            let below = max(pin.y + 16, y(bars.map(\.low).min()!) + 6)
+            for top in [above, below].sorted(by: { abs($0 + 10 - pin.y) < abs($1 + 10 - pin.y) }) {
+                let box = CGRect(x: left, y: top.rounded(), width: w, height: 21)
+                guard area.contains(box), abs(box.midY - pin.y) < 90,
+                      !occupied.contains(where: { $0.intersects(box) }) else { continue }
+                occupied.append(box.insetBy(dx: -3, dy: -3))
+                line(pin, CGPoint(x: pin.x, y: box.midY), blue, 1)
+                background(box, blue)
+                write(title, left + 8, box.minY + 4, blue)
+                write(outcome, box.maxX - 8, box.minY + 4, color, trailing: true)
+                return box
+            }
+            return .null
+        }
+        if let position = replay.open {
+            let pin = CGPoint(x: x(position.entry), y: y(position.price))
+            let delta = ((price ?? data.last!.close) - position.price) * position.side.sign
+            let value = (delta > 0 ? "+" : "") + priceText(delta) + (instrument.isFuture ? " pt" : "/sh")
+            _ = badge("\(position.side.rawValue) \(priceText(position.price))", at: pin,
+                      outcome: value, color: delta >= 0 ? gain : loss)
+            marker(pin, color: blue, direction: position.side.sign)
+        }
+        if let pending = replay.pending {
+            let point = CGPoint(x: x(data.count - 1), y: y(data.last!.close))
+            _ = badge("\(pending.rawValue) setup", at: point, color: blue)
+        }
+        if selected == nil {
+            for i in tradeMarks.indices.reversed() {
+                let mark = tradeMarks[i], trade = mark.trade
+                let side = trade.position.side
+                let title = (side == .long ? "▲ " : "▼ ") + priceText(trade.position.price) + " → " + priceText(trade.price)
+                let reason = trade.ambiguous ? "Stop*" : trade.reason.rawValue
+                tradeMarks[i].badge = badge(title, at: mark.entryPin,
+                                            outcome: "\(reason) \(pointsLabel(trade))\(instrument.isFuture ? " pt" : "/sh")", color: result(trade))
+            }
+        }
+
+        func pins(_ mark: TradeMark) {
+            let color = result(mark.trade)
+            line(mark.entry, mark.exit, surface, 3.5)
+            line(mark.entry, mark.exit, label, 1.6, dash: [4, 3])
+            if mark.crowded {
+                for (point, pin, tint) in [(mark.entry, mark.entryPin, blue), (mark.exit, mark.exitPin, color)] {
+                    line(point, pin, tint, 1.5)
+                    line(CGPoint(x: point.x - 3, y: point.y), CGPoint(x: point.x + 3, y: point.y), tint, 1.5)
+                }
+            }
+            marker(mark.entryPin, color: blue, direction: mark.trade.position.side.sign)
+            marker(mark.exitPin, color: color, direction: 0)
+        }
+
+        func leader(_ pin: CGPoint, _ box: CGRect, _ color: NSColor) {
+            guard area.contains(pin) else { return }
+            let end = CGPoint(x: min(box.maxX - 14, max(box.minX + 14, pin.x)),
+                              y: pin.y > box.midY ? box.maxY : box.minY)
+            let bend = CGPoint(x: end.x, y: pin.y + min(16, max(-16, end.y - pin.y)))
+            for (tint, width) in [(surface, 3.5), (color, 1.5)] {
+                line(pin, bend, tint, width)
+                line(bend, end, tint, width)
+            }
+        }
+
+        func details(_ mark: TradeMark, entry: CGRect, exit: CGRect) {
+            let trade = mark.trade, position = trade.position
+            let color = result(trade)
+            let start = Date(timeIntervalSince1970: Double(data[position.entry].time))
+            let end = trade.exitTime(on: data[trade.exit], interval: interval) {
+                timeLabel.string(from: Date(timeIntervalSince1970: Double($0)))
+            }
+            let reason = trade.ambiguous ? "Stop*" : trade.reason.rawValue
+            for (box, title, stamp, price, info, tint, side) in [
+                (entry, position.side.rawValue, "\(timeLabel.string(from: start)) open", position.price,
+                 dateLabel.string(from: start), blue, position.side.sign),
+                (exit, reason, end, trade.price, "\(pointsLabel(trade)) \(instrument.isFuture ? "pt" : "$/share") gross", color, 0.0)
+            ] {
+                background(box, tint)
+                marker(CGPoint(x: box.minX + 14, y: box.minY + 12), color: tint, direction: side)
+                write(title, box.minX + 26, box.minY + 5, tint, size: 12)
+                write(stamp, box.maxX - 9, box.minY + 6, ink, trailing: true)
+                write(priceText(price), box.minX + 9, box.minY + 22, ink, size: 13)
+                write(info, box.maxX - 9, box.minY + 23, side == 0 ? tint : label, trailing: true)
+            }
+        }
+
+        for mark in tradeMarks where mark.trade.position.entry != selected { pins(mark) }
+        let focus = tradeMarks.first { $0.trade.position.entry == selected }
+        if let focus {
+            if tradeStripHeight == 0 {
+                let boxes = focus.labels(in: area) { box in
+                    data[index(box.minX)...index(box.maxX)].contains {
+                        y($0.high) < box.maxY + 3 && y($0.low) > box.minY - 3
+                    }
+                }
+                leader(focus.entryPin, boxes.entry, blue)
+                leader(focus.exitPin, boxes.exit, result(focus.trade))
+                details(focus, entry: boxes.entry, exit: boxes.exit)
+            }
+            pins(focus)
+        }
+        cg.restoreGState()
+        if let focus, tradeStripHeight > 0 {
+            let box = CGRect(x: 4, y: chartBottom + 1, width: bounds.midX - 6, height: tradeStripHeight - 3)
+            details(focus, entry: box, exit: box.offsetBy(dx: bounds.midX - 2, dy: 0))
+        }
+    }
+
+    func drawDivider(_ cg: CGContext, y: CGFloat) {
+        cg.setFillColor(grid.cgColor)
+        cg.fill(CGRect(x: 0, y: y, width: bounds.width, height: 1))
+        cg.setFillColor(label.withAlphaComponent(0.55).cgColor)
+        cg.fill(CGRect(x: right / 2 - 14, y: y - 1, width: 28, height: 3))
+    }
+
+    func drawPaneAxis(_ pane: OscillatorPane, top: CGFloat, height: CGFloat) {
+        guard let scale = port.paneScales[pane] else { return }
+        let step = max(1, ceil(scale.span / max(2, height / 35) / 5) * 5)
+        for value in stride(from: floor(scale.value(at: 0) / step) * step, through: scale.value(at: 1), by: -step) {
+            if pane == .rsi && !(0...100).contains(value) { continue }
+            let y = top + scale.fraction(at: value) * height
+            guard y > top + 6, y < top + height - 6 else { continue }
+            text(String(Int(value)), center: CGPoint(x: (right + bounds.width) / 2, y: y))
+        }
+    }
+
+    func drawRSI(_ cg: CGContext, indices: ClosedRange<Int>) {
+        let settings = indicators.settings
+        let purple = Ink.color(dark ? 0xb697ff : 0x7e57c2)
+        let average = Ink.color(dark ? 0xe9ebf2 : 0x111111)
+        let selected = hoveredIndex ?? data.count - 1
+        let point = oscillator[selected]
+        let top = priceBottom + 1
+        drawDivider(cg, y: priceBottom)
+        caption("RSI \(settings.length)   \(point.map { priceText($0.value) } ?? "—")",
+                x: 7, y: top, color: purple)
+        if settings.showEMA {
+            caption("EMA \(settings.emaLength)   \(point.map { priceText($0.ema) } ?? "—")",
+                    x: compact ? 87 : 112, y: top, color: average)
+        }
+
+        let axis = scale(.rsi)
+        func y(_ value: Double) -> CGFloat { rsiTop + axis.fraction(at: value) * rsiHeight }
+        cg.saveGState()
+        defer { cg.restoreGState() }
+        cg.clip(to: CGRect(x: 0, y: rsiTop, width: bounds.width, height: rsiHeight))
+        drawPaneAxis(.rsi, top: rsiTop, height: rsiHeight)
+        let upper = y(Double(settings.upper)), lower = y(Double(settings.lower))
+        if settings.background {
+            cg.setFillColor(purple.withAlphaComponent(dark ? 0.14 : 0.09).cgColor)
+            cg.fill(CGRect(x: 0, y: upper, width: right, height: lower - upper))
+        }
+        cg.saveGState()
+        if settings.showBands {
+            cg.setLineDash(phase: 0, lengths: [4, 4])
+            cg.setLineWidth(1)
+            for level in [settings.upper, 50, settings.lower] {
+                let pos = y(Double(level))
+                cg.setStrokeColor(label.withAlphaComponent(level == 50 ? 0.35 : 0.7).cgColor)
+                cg.move(to: CGPoint(x: 0, y: pos))
+                cg.addLine(to: CGPoint(x: right, y: pos))
+                cg.strokePath()
+                let gap: CGFloat = compact ? 10 : 13
+                if port.paneScales[.rsi] == nil && lower - upper > gap && (level != 50 || min(lower - pos, pos - upper) > gap) {
+                    text("\(level)", center: CGPoint(x: (right + bounds.width) / 2, y: pos))
+                }
+            }
+        }
+        cg.restoreGState()
+
+        let first = max(0, indices.lowerBound - 1)
+        let last = min(data.count - 1, indices.upperBound + 1)
+        guard first <= last else { return }
+        let rsi = CGMutablePath(), ema = CGMutablePath()
+        var segments = [(start: Int, end: Int)]()
+        for i in first...last {
+            guard let p = oscillator[i] else { continue }
+            let a = CGPoint(x: x(i), y: y(p.value)), b = CGPoint(x: x(i), y: y(p.ema))
+            if i == first || oscillator[i - 1] == nil {
+                segments.append((i, i))
+                rsi.move(to: a)
+                ema.move(to: b)
+            } else {
+                segments[segments.count - 1].end = i
+                rsi.addLine(to: a)
+                ema.addLine(to: b)
+            }
+        }
+        cg.saveGState()
+        cg.clip(to: CGRect(x: 0, y: rsiTop - 1, width: right, height: rsiHeight + 2))
+        func gradient(_ color: NSColor, from: CGFloat, to: CGFloat) {
+            cg.saveGState()
+            for segment in segments {
+                cg.move(to: CGPoint(x: x(segment.start), y: from))
+                for i in segment.start...segment.end {
+                    cg.addLine(to: CGPoint(x: x(i), y: y(oscillator[i]!.value)))
+                }
+                cg.addLine(to: CGPoint(x: x(segment.end), y: from))
+                cg.closePath()
+            }
+            cg.clip()
+            let colors = [color.withAlphaComponent(0.06).cgColor, color.withAlphaComponent(0.75).cgColor]
+            if let fade = CGGradient(colorsSpace: nil, colors: colors as CFArray, locations: nil) {
+                cg.drawLinearGradient(fade, start: CGPoint(x: 0, y: from), end: CGPoint(x: 0, y: to), options: [])
+            }
+            cg.restoreGState()
+        }
+        if settings.overbought { gradient(Ink.color(0x4caf50), from: upper, to: y(100)) }
+        if settings.oversold { gradient(Ink.color(0xf23645), from: lower, to: y(0)) }
+        cg.setLineDash(phase: 0, lengths: [])
+        cg.setLineJoin(.round)
+        if settings.showEMA {
+            cg.setLineWidth(1.25)
+            cg.setStrokeColor(average.cgColor)
+            cg.addPath(ema)
+            cg.strokePath()
+        }
+        cg.setLineWidth(1.6)
+        cg.setStrokeColor(purple.cgColor)
+        cg.addPath(rsi)
+        cg.strokePath()
+        if let point, hoveredIndex != nil || first == last {
+            cg.setFillColor(purple.cgColor)
+            cg.fillEllipse(in: CGRect(x: x(selected) - 3, y: y(point.value) - 3, width: 6, height: 6))
+        }
+        cg.restoreGState()
+    }
+}
+
+private extension CandlePlot {
+    func drawWave(_ cg: CGContext, indices: ClosedRange<Int>, yPrice: (Double) -> CGFloat) {
+        let settings = indicators.waveTrend ? indicators.wave : simulation?.indicators.wave?.settings ?? indicators.wave
+        let blue = Ink.overlay(settings.fastColor, dark: dark)
+        let amber = Ink.overlay(settings.slowColor, dark: dark)
+        let visible = max(0, indices.lowerBound - 1)...min(data.count - 1, indices.upperBound + 1)
+        var range = max(80.0, Double(settings.threshold + 10))
+        for i in visible {
+            if let p = wavePoints[i] { range = max(range, abs(p.fast) + 6, abs(p.slow) + 6) }
+        }
+        waveFit = PaneScale(center: 0, span: ceil(range / 10) * 20)
+        let axis = scale(.wave)
+        func y(_ v: Double) -> CGFloat { waveTop + axis.fraction(at: v) * waveHeight }
+        cg.saveGState()
+        defer { cg.restoreGState() }
+        drawDivider(cg, y: waveStart)
+
+        let focus = hoveredIndex ?? data.count - 1
+        let point = wavePoints[focus]
+        var left: CGFloat = 7
+        func add(_ title: String, _ ink: NSColor) {
+            let width = (title as NSString).size(withAttributes: [.font: captionFont]).width
+            guard left + width < bounds.width - 4 else { return }
+            caption(title, x: left, y: waveStart + 1, color: ink)
+            left += width + (compact ? 9 : 15)
+        }
+        add("\(indicators.waveTrend ? "WT1" : "SIM WT1")  \(point.map { priceText($0.fast) } ?? "—")", blue)
+        add("WT2  \(point.map { priceText($0.slow) } ?? "—")", amber)
+        if wavePending { add("Setups pending history", label) }
+        let lastSetup = hoveredIndex ?? indices.last { wavePoints[$0]?.setup == true }
+        if let i = lastSetup, let cross = wavePoints[i], cross.cross != 0 {
+            let tint = cross.setup ? (cross.cross > 0 ? Ink.up(dark) : Ink.down(dark)) : label
+            let age = hoveredIndex == nil && i < focus ? " · \(focus - i) bars ago" : ""
+            add((cross.cross > 0 ? "↑ " : "↓ ") + cross.status + age, tint)
+            if hoveredIndex != nil {
+                for check in cross.checks {
+                    let name = check.filter.label + (check.mode == .require ? "*" : "")
+                    add("\(check.mark) \(name)", check.failure == nil ? tint : label)
+                }
+            }
+        }
+        if !wavePending, let point {
+            func arrow(_ side: Int?) -> String { side == 1 ? "↑" : side == -1 ? "↓" : side == 0 ? "→" : "—" }
+            if let rsi = point.rsi { add("RSI \(Int(rsi.rounded()))", label) }
+            add("4h \(arrow(point.four))   Week \(arrow(point.week))", label)
+        }
+        guard waveHeight > 8 else { return }
+        cg.saveGState()
+        cg.clip(to: CGRect(x: 0, y: waveTop, width: bounds.width, height: waveHeight))
+        drawPaneAxis(.wave, top: waveTop, height: waveHeight)
+
+        cg.setLineWidth(1)
+        for side in [-1.0, 1.0] {
+            let tint = side > 0 ? Ink.down(dark) : Ink.up(dark)
+            let edge = y(side * 50), outer = y(side * 60)
+            cg.setFillColor(tint.withAlphaComponent(dark ? 0.16 : 0.10).cgColor)
+            cg.fill(CGRect(x: 0, y: min(edge, outer), width: right, height: abs(edge - outer)))
+        }
+        let threshold = Double(settings.threshold)
+        for level in [-threshold, 0, threshold] {
+            let pos = y(level)
+            cg.setLineDash(phase: 0, lengths: level == 0 ? [] : [4, 4])
+            cg.setStrokeColor(label.withAlphaComponent(level == 0 ? 0.35 : 0.6).cgColor)
+            cg.move(to: CGPoint(x: 0, y: pos))
+            cg.addLine(to: CGPoint(x: right, y: pos))
+            cg.strokePath()
+            if port.paneScales[.wave] == nil && (level == 0 || abs(pos - y(0)) >= (compact ? 11 : 14)) {
+                text("\(Int(level))", center: CGPoint(x: (right + bounds.width) / 2, y: pos))
+            }
+        }
+
+        cg.clip(to: CGRect(x: 0, y: waveTop, width: right, height: waveHeight))
+        cg.setLineJoin(.round)
+        for fast in [true, false] {
+            cg.setStrokeColor((fast ? blue : amber).cgColor)
+            cg.setLineWidth(fast ? 1.7 : 1.4)
+            cg.setLineDash(phase: 0, lengths: fast ? [] : [4, 2])
+            for i in visible {
+                guard let point = wavePoints[i] else { continue }
+                let location = CGPoint(x: x(i), y: y(fast ? point.fast : point.slow))
+                if i == visible.lowerBound || wavePoints[i - 1] == nil { cg.move(to: location) }
+                else { cg.addLine(to: location) }
+            }
+            cg.strokePath()
+        }
+        cg.restoreGState()
+        cg.setLineDash(phase: 0, lengths: [])
+        cg.setLineJoin(.round)
+        cg.clip(to: CGRect(x: 0, y: priceTop, width: right, height: bottom - priceTop))
+        let surface = Ink.surface(dark)
+        let radius: CGFloat = compact ? 5.5 : 6.5
+        var lastScoreEnd: CGFloat = -1
+        for i in indices {
+            guard let p = wavePoints[i], p.cross != 0, p.setup || settings.showCrosses else { continue }
+            let px = x(i), py = y(p.slow)
+            let inside = py >= waveTop && py <= bottom - 7
+            guard p.setup else {
+                guard inside else { continue }
+                cg.setLineWidth(1.3)
+                cg.setStrokeColor(surface.cgColor)
+                cg.setFillColor(label.cgColor)
+                cg.addEllipse(in: CGRect(x: px - 2.7, y: py - 2.7, width: 5.4, height: 5.4))
+                cg.drawPath(using: .fillStroke)
+                continue
+            }
+            let long = p.cross > 0
+            let tint = long ? Ink.up(dark) : Ink.down(dark)
+            let (passed, total) = p.score
+            // Both shapes start at the tip and run clockwise around their right half.
+            func marker(_ vertices: [CGPoint]) {
+                let path = CGMutablePath()
+                path.addLines(between: vertices)
+                path.closeSubpath()
+                cg.setLineWidth(4)
+                cg.setStrokeColor(surface.cgColor)
+                cg.setFillColor(surface.cgColor)
+                cg.addPath(path)
+                cg.drawPath(using: .fillStroke)
+                cg.setStrokeColor(tint.cgColor)
+                cg.setFillColor(tint.cgColor)
+                cg.setLineWidth(1.8)
+                cg.addPath(path)
+                cg.drawPath(using: passed == total ? .fillStroke : .stroke)
+                if passed > 0 && passed < total {
+                    cg.addLines(between: Array(vertices.prefix(3)))
+                    cg.fillPath()
+                }
+            }
+            if inside {
+                marker([CGPoint(x: px, y: py - radius), CGPoint(x: px + radius, y: py),
+                        CGPoint(x: px, y: py + radius), CGPoint(x: px - radius, y: py)])
+            }
+            let top = long ? py - radius - 16 : py + radius + 1
+            if inside && top >= waveTop && top < bottom - 14 && total > 0 && !compact &&
+                waveHeight > 60 && px > lastScoreEnd + 21 && px < right - 16 {
+                let scoreColor = dark ? tint : Ink.color(long ? 0x007363 : 0xbc3049)
+                caption("\(passed)/\(total)", x: px - 9, y: top, color: scoreColor, limit: right)
+                lastScoreEnd = px + 12
+            }
+            if settings.priceMarkers {
+                let dy: CGFloat = long ? 1 : -1
+                let tip = yPrice(long ? data[i].low : data[i].high) + 4 * dy
+                let base = tip + 10 * dy
+                guard min(base, tip) >= priceTop + 2 && max(base, tip) <= priceBottom - 2 else { continue }
+                marker([CGPoint(x: px, y: tip), CGPoint(x: px + 6, y: base),
+                        CGPoint(x: px, y: base), CGPoint(x: px - 6, y: base)])
+            }
+        }
+    }
+}

@@ -1,0 +1,2 @@
+# Keep upstream protocol sources byte-for-byte, including comment whitespace.
+Bridge/proto/*.proto -text -whitespace linguist-vendored

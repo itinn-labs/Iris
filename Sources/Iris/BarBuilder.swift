@@ -1,0 +1,182 @@
+import Foundation
+
+/// Uses the same time buckets for historical bars, live replacements and Demo.
+struct BarBuilder {
+    let interval: Interval
+    let source: Interval
+    let splitSession: Bool
+    private let replay: Bool
+    let waveReplay: Bool
+    private let zone: TimeZone
+    private let future: Bool
+    private let market: EuropeanMarket?
+    private(set) var latest: Candle?
+    private(set) var components = Series()
+    private var prefix: Candle?
+    private var current: Candle?
+
+    var usesHalfHourHistory: Bool { replay && source == .thirty }
+
+    var waveTrend = false
+    var waveHistory: Int { waveTrend && interval.minutes < 60 ? 12 * 1440 / source.minutes : 0 }
+    // Let the live subscription start with its normal short window. Load the
+    // extra sessions for the previous week and hourly EMA on the paging feed.
+    var waveSessions: Int? {
+        let minimum = waveHistory > 0 ? 16 : 0
+        if waveReplay { return max(minimum, days ?? 0) }
+        return minimum > (days ?? 0) ? minimum : nil
+    }
+
+    var days: Int? {
+        if waveReplay { return source == .minute ? 10 : 30 }
+        // Slow Hull reversals are rare. A 120-day request is about 5,500 half-hour bars.
+        if usesHalfHourHistory { return 120 }
+        if replay && !future { return min(60, max(5, interval.minutes * 2)) }
+        guard interval != source, interval.isIntraday else { return nil }
+        return max(3, min(120, interval.minutes / 2, source.minutes * 30))
+    }
+
+    init(_ instrument: Instrument, _ interval: Interval, simulate: Bool, historySource: Interval? = nil,
+         sessionAligned: Bool = false, wave: Bool = false) {
+        self.interval = interval
+        zone = instrument.zone
+        future = instrument.isFuture
+        market = instrument.market
+        replay = simulate && HullSimulation.supports(instrument, interval)
+        waveReplay = replay && wave
+        splitSession = (market != nil || (replay && !wave) || sessionAligned) && interval.isIntraday && 30 % interval.minutes != 0
+        if let historySource {
+            source = historySource
+        } else if !interval.isIntraday {
+            source = .day
+        } else if waveReplay {
+            source = interval.minutes.isMultiple(of: 5) ? .five : .minute
+        } else if !splitSession && Interval.defaults.contains(interval) {
+            source = interval
+        } else {
+            // Every component bar must fit between the session cuts.
+            let sizes = splitSession ? [30, 15, 10, 5, 3, 2, 1] : [60, 30, 15, 10, 5, 3, 2, 1]
+            let size = sizes.first { interval.minutes.isMultiple(of: $0) }!
+            source = Interval(rawValue: "\(size)m")!
+        }
+    }
+
+    private func start(_ stamp: Int) -> Int {
+        if !interval.isIntraday { return interval.calendarStart(stamp, zone: zone, cmeSession: future && source.isIntraday) }
+        let local = stamp + zone.secondsFromGMT(for: Date(timeIntervalSince1970: Double(stamp)))
+        let midnight = stamp - local % 86400
+        var anchor = midnight
+        if future {
+            // Chicago times. Cut the replay at the cash open and close, including short final candles.
+            let minute = (stamp - midnight) / 60
+            if minute >= 1020 { anchor += 1020 * 60 }
+            else if splitSession && minute >= 900 { anchor += 900 * 60 }
+            else if splitSession && minute >= 510 { anchor += 510 * 60 }
+            else { anchor -= 420 * 60 }
+        } else if splitSession {
+            let minute = (stamp - midnight) / 60
+            let open = market?.open ?? 570
+            let close = market?.close ?? TradingPeriods.equityClose(Date(timeIntervalSince1970: Double(stamp)))
+            if minute >= close { anchor += close * 60 }
+            else if minute >= open { anchor += open * 60 }
+        }
+        return anchor + (stamp - anchor) / interval.seconds * interval.seconds
+    }
+
+    // coveredUntil is the end of the last received component, which can be
+    // well before this candle's scheduled close.
+    func closeTime(for stamp: Int, hours: TradingHours, demo: Bool) -> Int {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = zone
+        let date = Date(timeIntervalSince1970: Double(stamp))
+        if !interval.isIntraday && demo {
+            return interval.offset(stamp, by: 1, zone: zone)
+        }
+        if interval == .week || interval == .month {
+            // Start with the last weekday, then account for scheduled market
+            // closures and shorter sessions. See the calendars in the README.
+            var end = calendar.date(byAdding: interval.calendarUnit, value: 1, to: date)!
+            repeat { end = calendar.date(byAdding: .day, value: -1, to: end)! } while calendar.isDateInWeekend(end)
+            let parts = calendar.dateComponents([.year, .month, .day], from: end)
+            let key = parts.year! * 10000 + parts.month! * 100 + parts.day!
+            var daysBack = 0
+            var minutes = market?.close ?? (future ? 960 : TradingPeriods.equityClose(end))
+            if market == .xetra || market == .xetra2 {
+                switch key {
+                case 20261225: daysBack = 2
+                case 20270101: (daysBack, minutes) = (2, 14 * 60)
+                case 20261231: (daysBack, minutes) = (1, 14 * 60)
+                case 20260403, 20260501, 20270326, 20271224, 20271231: daysBack = 1
+                default: break
+                }
+            } else if market == nil {
+                switch key {
+                case 20261225: (daysBack, minutes) = (1, future ? 12 * 60 + 15 : 13 * 60)
+                case 20270101, 20270326, 20271224: daysBack = 1
+                case 20270531: daysBack = 3
+                case 20260403, 20260619, 20260703, 20270618: if !future { daysBack = 1 }
+                default: break
+                }
+            }
+            let last = calendar.date(byAdding: .day, value: -daysBack, to: end)!
+            return Int(last.timeIntervalSince1970) + minutes * 60
+        }
+        let midnight = Int(calendar.startOfDay(for: date).timeIntervalSince1970)
+        let open = market?.open ?? (future ? 510 : 570)
+        let close = market?.close ?? (future ? 900 : TradingPeriods.equityClose(date))
+        if interval == .day {
+            return midnight + (future ? 960 : close) * 60
+        }
+        var end = stamp + interval.seconds
+        if interval == .fourHours && source == interval && (future || !demo) {
+            // IBKR's first 4h bar after a session break can start inside a UTC bucket.
+            end = (stamp / interval.seconds + 1) * interval.seconds
+        }
+        let minute = (stamp - midnight) / 60
+        if splitSession && minute < open { end = min(end, midnight + open * 60) }
+        if (splitSession || hours == .regular || market != nil) && minute < close {
+            end = min(end, midnight + close * 60)
+        }
+        if !demo {
+            if future && minute < 960 { end = min(end, midnight + 960 * 60) }
+            if !future && market == nil && minute < 1200 { end = min(end, midnight + 1200 * 60) }
+        }
+        return end
+    }
+
+    mutating func put(_ bar: Candle) -> Candle? {
+        guard latest == nil || bar.time >= latest!.time else { return nil }
+        if source != interval || usesHalfHourHistory || waveReplay { components.put(bar) }
+        defer { latest = bar }
+        guard source != interval else { return bar }
+        let time = start(bar.time)
+        if current?.time != time {
+            prefix = nil
+        } else if latest?.time != bar.time {
+            // Save everything before the newest component. IBKR sends its cumulative volume repeatedly.
+            prefix = current
+        }
+        var result = prefix ?? Candle(time: time, open: bar.open, high: bar.high, low: bar.low,
+                                      close: bar.close, volume: 0, coveredUntil: interval.isIntraday ? time : nil, mesExpiry: bar.mesExpiry)
+        result.high = max(result.high, bar.high)
+        result.low = min(result.low, bar.low)
+        result.close = bar.close
+        result.mesExpiry = bar.mesExpiry
+        result.volume += bar.volume
+        if result.coveredUntil == bar.time { result.coveredUntil = bar.time + source.seconds }
+        current = result
+        return result
+    }
+
+    mutating func history(_ bars: [Candle]) -> Series {
+        components = Series()
+        latest = nil
+        current = nil
+        prefix = nil
+        var result = Series()
+        for bar in bars {
+            if let candle = put(bar) { result.put(candle) }
+        }
+        return result
+    }
+}
