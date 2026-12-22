@@ -191,6 +191,7 @@ private struct OverviewTile<Reorder: Gesture>: View {
                       indicators: store.presets.current, simulation: nil, inspected: .constant(nil),
                       requestOlder: { [weak store] in store?.loadOlder(minimumBars: $0) },
                       activate: { [weak model, weak pane] in
+                          model?.settings.usage.record(.studio)
                           if let pane, let index = model?.current.panes.firstIndex(where: { $0 === pane }) { model?.focus(index) }
                       }, overview: options, timeline: options.sync == true ? workspace.timeline : nil,
                       drawings: options.showDrawings == true ? model.drawingLayer(symbol, editable: false) : nil)

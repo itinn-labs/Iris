@@ -93,6 +93,32 @@ struct WorkspaceBar: View {
                 .onChange(of: model.current.id, initial: true) { reader.scrollTo(model.current.id) }
                 .onChange(of: model.workspaces.map(\.id)) { reader.scrollTo(model.current.id) }
             }
+            if model.current.overview == nil {
+                Button {
+                    if model.practice.visible {
+                        model.portfolioMode = .readOnly
+                    } else {
+                        model.portfolioMode = .irisPaper
+                        if model.practice.selected == nil && !model.portfolio.expanded { model.portfolio.toggle() }
+                    }
+                } label: {
+                    Label("Iris Paper", systemImage: "banknote")
+                        .foregroundStyle(model.practice.visible ? accent : Color.secondary)
+                        .padding(.horizontal, 7).frame(height: 26)
+                        .background(accent.opacity(model.practice.visible ? 0.12 : 0), in: RoundedRectangle(cornerRadius: 6))
+                        .contentShape(Rectangle())
+                }
+                .fixedSize().accessibilityAddTraits(model.practice.visible ? .isSelected : [])
+                .iconHelp(model.practice.visible ? "Close Iris Paper and lock quick trading" : "Show the local Iris Paper trading bar")
+                Button { model.tradesHidden.toggle() } label: {
+                    Label(model.tradesHidden ? "Show trades" : "Hide trades",
+                          systemImage: model.tradesHidden ? "eye.slash" : "eye")
+                        .foregroundStyle(model.tradesHidden ? accent : Color.secondary)
+                        .frame(height: 26).contentShape(Rectangle())
+                }
+                .fixedSize()
+                .iconHelp("Toggle trade markers, positions, order lines and strategy trades on all charts. Orders keep working.")
+            }
             Button { model.portfolio.toggle() } label: {
                 Label(model.paper.armed ? "IBKR unlocked" : model.practice.runs.isEmpty ? "Portfolio" : "Portfolio • \(model.practice.runs.count)", systemImage: model.paper.armed ? "lock.open.fill" : model.portfolio.monitoring || model.paper.connected ? "briefcase.fill" : "briefcase")
                     .fontWeight(.medium)

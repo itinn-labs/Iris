@@ -7,6 +7,19 @@ struct ChartBadges {
     let dark: Bool
     var used: [CGRect] = []
 
+    static func marker(_ cg: CGContext, at p: CGPoint, sign: CGFloat, diamond: Bool,
+                       color: NSColor, dark: Bool, radius r: CGFloat = 5) {
+        cg.setLineWidth(1.3)
+        cg.setStrokeColor(Ink.surface(dark).cgColor)
+        cg.setFillColor(color.cgColor)
+        cg.move(to: CGPoint(x: p.x, y: p.y - r * sign))
+        cg.addLine(to: CGPoint(x: p.x + r, y: diamond ? p.y : p.y + r * sign))
+        if diamond { cg.addLine(to: CGPoint(x: p.x, y: p.y + r * sign)) }
+        cg.addLine(to: CGPoint(x: p.x - r, y: diamond ? p.y : p.y + r * sign))
+        cg.closePath()
+        cg.drawPath(using: .fillStroke)
+    }
+
     @discardableResult
     mutating func label(_ text: String, pin: CGPoint, center: CGPoint, ink: NSColor, cg: CGContext,
                         trailing: CGFloat = 0, allowMargins: Bool = false) -> CGRect? {
@@ -48,8 +61,8 @@ struct ChartBadges {
 }
 
 extension AccountOverlay {
-    func draw(in cg: CGContext, scale: DrawingScale, indices: ClosedRange<Int>, dark: Bool, hovered: Int?,
-              zone: TimeZone, trades: inout [PracticeMark], moving: ChartExit? = nil) -> [ChartExitHandle] {
+    func draw(in cg: CGContext, scale: DrawingScale, indices: ClosedRange<Int>, dark: Bool, pointer: CGPoint?,
+              zone: TimeZone, trades: [AccountTradeMark], moving: ChartExit? = nil) -> [ChartExitHandle] {
         guard !holdings.isEmpty || !orders.isEmpty || !fills.isEmpty else { return [] }
         var handles: [ChartExitHandle] = []
         let area = scale.area
@@ -58,6 +71,7 @@ extension AccountOverlay {
         cg.clip(to: area)
         cg.setLineDash(phase: 0, lengths: [])
         var badges = ChartBadges(area: area, dark: dark)
+        var levelLines: [CGRect] = []
         // Keep the newest candles legible even with the position and both exits shown.
         func reserveCandle(_ i: Int) {
             let bar = scale.bars[i]
@@ -89,6 +103,7 @@ extension AccountOverlay {
             }
             let outside = p.y < area.minY || p.y > area.maxY
             if !outside {
+                levelLines.append(CGRect(x: left, y: p.y - 2, width: area.maxX - left, height: 4))
                 cg.setStrokeColor(color.withAlphaComponent(0.85).cgColor)
                 cg.setLineWidth(1.3)
                 cg.setLineDash(phase: 0, lengths: order ? [5, 4] : [])
@@ -165,39 +180,45 @@ extension AccountOverlay {
         }
         for p in holdings where interactive(p.contract, p.paper) { holding(p) }
         for order in orders where interactive(order.contract, order.paper) { orderLevel(order) }
+        for p in holdings where !interactive(p.contract, p.paper) { holding(p) }
+        for order in orders where !interactive(order.contract, order.paper) { orderLevel(order) }
+        // Keep individual markers when the chart session omits a leg.
+        var linked = Set<BrokerFill>()
+        for mark in trades where mark.trade.entry.contract.practiceSource == nil {
+            linked.insert(mark.trade.entry)
+            if let exit = mark.trade.exit { linked.insert(exit) }
+        }
         let marks = fills.compactMap { fill -> (BrokerFill, Int)? in
             guard fill.contract.practiceSource == nil,
+                  !linked.contains(fill),
                   let i = fill.index(in: scale.bars, instrument: scale.instrument, interval: scale.interval),
                   indices.contains(i) else { return nil }
             return (fill, i)
         }
-        func priority(_ mark: (BrokerFill, Int)) -> Int { mark.0 == focus ? 2 : mark.1 == hovered ? 1 : 0 }
-        for (f, i) in marks.sorted(by: { priority($0) > priority($1) }) {
+        var reserved = false
+        for (f, i) in marks {
             let p = scale.point(DrawingAnchor(time: scale.bars[i].time, price: f.price))
             guard area.contains(p) else { continue }
-            let color = ink(f.buy)
+            let color = f.reportedResult.map { ink($0 > 0) } ?? Ink.color(dark ? 0x94bdff : 0x214ea7)
             let sign: CGFloat = f.buy ? 1 : -1
-            let center = CGPoint(x: p.x, y: p.y + sign * 36)
-            var text = "\(origin(f.contract, f.paper)) \(f.action) \(qty(f.quantity))  ·  \(priceText(f.price))"
-            if i == hovered || focus == f {
-                let stamp = Date(timeIntervalSince1970: Double(f.time))
-                text += "  ·  " + stamp.formatted(Date.FormatStyle(date: .omitted, time: .standard, timeZone: zone))
+            ChartBadges.marker(cg, at: p, sign: sign, diamond: f.reportedResult != nil, color: color,
+                               dark: dark, radius: f == focus ? 7 : 5)
+            guard let pointer, abs(pointer.x - p.x) <= 9, abs(pointer.y - p.y) <= 9 else { continue }
+            if !reserved {
+                for i in indices.dropLast(candleCount) { reserveCandle(i) }
+                badges.used += levelLines
+                reserved = true
             }
-            badges.label(text, pin: p, center: center, ink: color, cg: cg)
-            cg.setLineWidth(f == focus ? 3 : 2)
-            cg.setStrokeColor(color.cgColor)
-            cg.setFillColor(Ink.surface(dark).cgColor)
-            let radius: CGFloat = f == focus ? 6 : 4
-            cg.addEllipse(in: CGRect(x: p.x - radius, y: p.y - radius, width: radius * 2, height: radius * 2))
-            cg.drawPath(using: .fillStroke)
+            let center = CGPoint(x: p.x, y: p.y + sign * 42)
+            var text = "\(origin(f.contract, f.paper)) \(f.action) \(qty(f.quantity))  ·  \(priceText(f.price))"
+            if let result = f.reportedResult {
+                text += "  ·  \(result > 0 ? "+" : "")\(priceText(result)) P&L"
+            }
+            let stamp = Date(timeIntervalSince1970: Double(f.time))
+            text += "  ·  " + stamp.formatted(Date.FormatStyle(date: .omitted, time: .standard, timeZone: zone))
+            badges.label(text, pin: p, center: center, ink: color, cg: cg, allowMargins: true)
         }
-
-        for p in holdings where !interactive(p.contract, p.paper) { holding(p) }
-        for order in orders where !interactive(order.contract, order.paper) { orderLevel(order) }
-        if !trades.isEmpty {
-            for i in indices.dropLast(candleCount) { reserveCandle(i) }
-            for i in trades.indices.reversed() { trades[i].draw(cg, badges: &badges) }
-        }
+        for mark in trades { mark.draw(cg, dark: dark) }
         return handles
     }
 }
@@ -242,7 +263,7 @@ extension IrisPaper {
             result.fills.append(fill)
             // Older journals have no exit snapshot. Reconstruct only the known average and size.
             if let net = f.net, let entry = basis {
-                result.practiceTrades.append(PracticeTrade(entry: entry, exit: fill, stop: f.closed?.stop,
+                result.accountTrades.append(AccountTrade(entry: entry, exit: fill, stop: f.closed?.stop,
                                                           target: f.closed?.target, pnl: net))
             } else if let entry = basis {
                 let average = (entry.price * Double(quantity) + f.price * Double(f.size)) / Double(quantity + f.size)
@@ -256,7 +277,7 @@ extension IrisPaper {
         result.fills[start...].reverse()
         if let entry = basis, let p = account.positions[instrument.id], p.expiry == expiry {
             let mark = price(p, source: source, now: now)
-            result.practiceTrades.append(PracticeTrade(entry: entry, exit: nil, stop: p.stop, target: p.target,
+            result.accountTrades.append(AccountTrade(entry: entry, exit: nil, stop: p.stop, target: p.target,
                 pnl: mark.map { p.profit(at: $0.price) }))
         }
     }

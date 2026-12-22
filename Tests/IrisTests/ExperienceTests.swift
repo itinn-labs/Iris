@@ -127,14 +127,17 @@ import Testing
         NSApp.setActivationPolicy(policy)
     }
     app.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
+    let menu = try #require(NSApp.mainMenu?.items.first?.submenu)
+    #expect(menu.item(withTitle: "Check for Updates…")?.action == #selector(AppDelegate.checkForUpdates))
+    #expect(IrisVersion.releases.host == "iris.itinn.eu" && IrisVersion.releases.path == "/releases")
     let window = try #require(app.welcomeWindow)
     try await Task.sleep(for: .milliseconds(175))
     #expect(window.isVisible)
     #expect(app.store.presets.current.count == 2 && app.store.presets.current.volume)
     let content = try #require(window.contentView)
-    #expect(content.bounds.size == CGSize(width: 544, height: 522))
+    #expect(content.bounds.size == CGSize(width: 544, height: 594))
     func banner() throws -> Data {
-        let area = CGRect(x: 105, y: content.isFlipped ? 40 : 392, width: 265, height: 90)
+        let area = CGRect(x: 105, y: content.isFlipped ? 40 : content.bounds.height - 130, width: 265, height: 90)
         let bitmap = try #require(content.bitmapImageRepForCachingDisplay(in: area))
         content.cacheDisplay(in: area, to: bitmap)
         return try #require(bitmap.representation(using: .png, properties: [:]))
@@ -153,18 +156,19 @@ import Testing
         }
         try await Task.sleep(for: .milliseconds(110))
     }
-    for top in [265, 333, 398] {
+    for top in [285, 351, 417] {
         try await click(x: 438, top: CGFloat(top))
+        #expect(content.bounds.size == CGSize(width: 544, height: 594))
         let detail = try banner()
         #expect(detail != home)
         pages.insert(detail)
-        try await click(x: 63, top: 496)
+        try await click(x: 63, top: window.frame.height - 26)
         #expect(try banner() == home)
         #expect(app.model.workspaces.count == 1 && app.store.source == .demo)
         #expect(!app.model.providers.hasKey)
     }
     #expect(pages.count == 3)
-    try await click(x: 438, top: 194)
+    try await click(x: 438, top: 202)
     #expect(app.welcomeWindow == nil && app.studio?.isVisible == true)
     #expect(app.model.current.panes.count == 4)
 }

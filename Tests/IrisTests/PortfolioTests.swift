@@ -6,9 +6,123 @@ private let mes = Instrument.catalog[0]
 private let stamp = 1_798_500_000
 private let contract = BrokerListing(contractID: 1, symbol: "MES", local: "MESH7", kind: "FUT", currency: "USD",
                                      venue: "CME", expiry: "202703")
-private func fill(_ time: Int, price: Double = 100, side: String = "BOT") -> BrokerFill {
-    BrokerFill(contract: contract, time: time, reported: "Fixture", side: side, exchange: "CME", quantity: 1,
-               price: price, fee: 0.62, feeCurrency: "USD")
+private func fill(_ time: Int, price: Double = 100, side: String = "BOT", size: Double = 1,
+                  result: Double? = nil, listing: BrokerListing = contract) -> BrokerFill {
+    BrokerFill(contract: listing, time: time, reported: "Fixture", side: side, exchange: "CME", quantity: size,
+               price: price, fee: 0.62, feeCurrency: "USD", realized: result)
+}
+
+@Test func brokerTradeScalePartialAndReversal() throws {
+    let data = PortfolioSnapshot(balancesAt: 1, tradesAt: 1)
+    let start = fill(stamp, size: 2)
+    let add = fill(stamp + 1, price: 106)
+    let reduce = fill(stamp + 2, price: 103, side: "SLD", result: 3.76)
+    let flip = fill(stamp + 3, price: 101, side: "SELL", size: 5, result: -12.48)
+    let cover = fill(stamp + 4, price: 98, side: "BUY", size: 3, result: 41.28)
+    let pairs = data.matchedTrades([cover, flip, reduce, add, start])
+    try #require(pairs.count == 3)
+    #expect(pairs.map(\.closedSize) == [1, 2, 3])
+    #expect(pairs.map(\.pnl) == [3.76, -12.48, 41.28])
+    #expect(pairs.map(\.averageEntry) == [102, 102, nil])
+    #expect(pairs[0].entry == start && pairs[0].exit == reduce && pairs[1].entry == start)
+    #expect(pairs[2].entry == flip && pairs[2].exit == cover)
+    #expect(pairs[0].summary.hasPrefix("IB ▲ avg ") && pairs[2].summary.hasPrefix("IB ▼"))
+    #expect(pairs[1].details(zone: mes.zone).first?.contains("2 closed") == true)
+    #expect(pairs.allSatisfy { $0.stop == nil && $0.target == nil })
+}
+
+@Test func brokerTradeHistoryBoundaries() throws {
+    var data = PortfolioSnapshot(balancesAt: 1, tradesAt: 1)
+    let buy = fill(stamp)
+    let close = fill(stamp + 5, price: 99, side: "SLD", result: -6.24)
+    let carry = fill(stamp - 10, price: 105, side: "SLD", result: 16.25)
+    let pair = data.matchedTrades([close, buy, carry])
+    #expect(pair.count == 1 && pair.first?.entry == buy && pair.first?.exit == close)
+    #expect(data.matchedTrades([buy, carry]).isEmpty)
+    #expect(data.matchedTrades([close, fill(close.time)]).isEmpty)
+    #expect(data.matchedTrades([close, fill(0)]).isEmpty)
+    #expect(data.matchedTrades([close, fill(stamp, side: "UNKNOWN")]).isEmpty)
+    let unknown = data.matchedTrades([fill(stamp + 1, side: "SLD", result: 0), buy])
+    #expect(unknown.count == 1 && unknown.first?.pnl == nil)
+    #expect(data.matchedTrades([fill(stamp + 1, side: "SLD"), buy]).count == 1)
+    let june = BrokerListing(contractID: 2, symbol: "MES", local: "MESM7", kind: "FUT", currency: "USD",
+                             venue: "CME", expiry: "202706")
+    #expect(data.matchedTrades([close, fill(stamp, listing: june)]).isEmpty)
+    data.warning = "Incomplete"
+    #expect(data.matchedTrades([close, buy]).isEmpty)
+    data.warning = ""
+    data.tradesAt = 0
+    #expect(data.matchedTrades([close, buy]).isEmpty)
+}
+
+@Test func brokerTradeFractionalShares() throws {
+    let stock = BrokerListing(contractID: 3, symbol: "QQQ", local: "QQQ", kind: "STK", currency: "USD",
+                              venue: "NASDAQ", expiry: "")
+    let data = PortfolioSnapshot(balancesAt: 1, tradesAt: 1)
+    let fills = [fill(stamp + 3, price: 99, side: "SLD", size: 0.3, result: -0.5, listing: stock),
+                 fill(stamp + 1, price: 101, size: 0.2, listing: stock), fill(stamp, size: 0.1, listing: stock)]
+    let trade = try #require(data.matchedTrades(fills).first)
+    #expect(trade.closedSize == 0.3 && trade.pnl == -0.5)
+    let average = try #require(trade.averageEntry)
+    #expect(abs(average - (100 + 2.0 / 3)) < 1e-8)
+}
+
+@Test @MainActor func brokerTradeLiveReportsAndIsolation() throws {
+    for paper in [false, true] {
+        let store = PortfolioStore(paper: paper)
+        store.start()
+        store.receive(BrokerEvent(kind: "accounts", accounts: ["One", "Two"]))
+        let slot = store.requestID
+        let first = fill(stamp, price: 101)
+        let last = fill(stamp + 3, price: 98)
+        var data = PortfolioSnapshot(trades: ["a": first, "b": fill(stamp + 2, side: "SLD"), "c": last],
+                                     balancesAt: 1, tradesAt: 1)
+        func send() -> AccountOverlay {
+            store.receive(BrokerEvent(id: slot, kind: "portfolio", portfolio: data))
+            return store.overlay(for: mes)
+        }
+        #expect(send().accountTrades.isEmpty)
+        data.trades["b"]?.realized = -6.24
+        #expect(send().accountTrades.isEmpty)
+        data.holdings["1"] = Holding(contract: contract, quantity: 1, average: last.price, price: nil,
+                                     value: nil, unrealized: nil, realized: nil)
+        let complete = send()
+        #expect(complete.fills.count == 3 && complete.accountTrades.filter { $0.exit != nil }.count == 1)
+        let trade = try #require(complete.accountTrades.first)
+        #expect(trade.entry.time == first.time && trade.pnl == -6.24)
+        #expect(trade.summary.hasPrefix(paper ? "IB Paper ▲" : "IB ▲"))
+        data.trades["b"]?.realized = -6.12
+        #expect(send().accountTrades.first?.pnl == -6.12)
+        store.showTrades = false
+        #expect(store.overlay(for: mes).accountTrades.isEmpty)
+        store.showTrades = true
+        store.select(2)
+        #expect(send().accountTrades.isEmpty && store.snapshot == nil)
+    }
+}
+
+@Test @MainActor func brokerTradeTracksActivePosition() throws {
+    let stock = BrokerListing(contractID: 3, symbol: "QQQ", local: "QQQ", kind: "STK", currency: "USD",
+                              venue: "NASDAQ", expiry: "")
+    let instrument = try #require(stock.instrument)
+    let store = PortfolioStore()
+    store.start()
+    store.receive(BrokerEvent(kind: "accounts", accounts: ["One"]))
+    var data = PortfolioSnapshot(holdings: ["3": Holding(contract: stock, quantity: 1, average: 100, price: nil,
+        value: nil, unrealized: 4, realized: nil)], trades: ["a": fill(stamp, listing: stock)], balancesAt: 1, tradesAt: 1)
+    func update() -> AccountTrade? {
+        store.receive(BrokerEvent(id: store.requestID, kind: "portfolio", portfolio: data))
+        return store.overlay(for: instrument).accountTrades.first
+    }
+    let open = try #require(update())
+    #expect(open.exit == nil && open.pnl == 4 && open.details(zone: .gmt)[0].contains("IBKR"))
+    data.holdings["3"]?.stream = PositionPnL(at: stamp + 1, daily: nil, unrealized: -2, realized: nil)
+    #expect(update()?.pnl == -2)
+    store.showPositions = false
+    #expect(update() == nil)
+    data.holdings = [:]
+    data.trades["b"] = fill(stamp + 2, price: 99, side: "SLD", result: -1.25, listing: stock)
+    #expect(update()?.pnl == -1.25)
 }
 
 @Test func portfolioCandleIdentity() throws {
@@ -45,6 +159,12 @@ private func fill(_ time: Int, price: Double = 100, side: String = "BOT") -> Bro
     update.id = store.requestID
     store.receive(update)
     #expect(store.overlay(for: mes).fills == [fill(stamp)])
+    var close = fill(stamp, side: "SLD")
+    #expect(close.reportedResult == nil)
+    close.realized = 0
+    #expect(close.reportedResult == nil)
+    close.realized = -7.5
+    #expect(close.reportedResult == -7.5)
     store.showTrades = false
     #expect(store.overlay(for: mes).fills.isEmpty)
     store.select(2)
@@ -177,10 +297,12 @@ private func fill(_ time: Int, price: Double = 100, side: String = "BOT") -> Bro
         return sample
     }
     let a = bars[bars.count - 37], b = bars[bars.count - 36]
+    var exit = fill(b.time, price: b.close, side: "SLD")
+    exit.realized = -7.5
     let sample = PortfolioSnapshot(currency: "USD", values: ["NetLiquidation": 10150, "TotalCashValue": 10050, "Daily": 150,
         "Realized": 50, "Unrealized": 100, "AvailableFunds": 8900, "BuyingPower": 20000, "InitMarginReq": 1250,
         "MaintMarginReq": 1000, "ExcessLiquidity": 9150], cash: ["USD": 10050], holdings: ["1": h], working: [o],
-        trades: ["a": fill(a.time, price: a.close), "b": fill(b.time, price: b.close, side: "SLD")],
+        trades: ["a": fill(a.time, price: a.close), "b": exit],
         balancesAt: time, workingAt: time, completedAt: time, tradesAt: time)
     portfolio.receive(BrokerEvent(id: portfolio.requestID, kind: "portfolio", portfolio: sample))
     portfolio.expanded = true
@@ -205,6 +327,35 @@ private func fill(_ time: Int, price: Double = 100, side: String = "BOT") -> Bro
     view.account = AccountOverlay(holdings: [h], orders: [o], fills: sample.fills)
     view.configure(bars, price: nil, instrument: mes, interval: .five, compact: false, dark: false, indicators: indicators)
     try render(view, "portfolio-plain")
+    let original = view.account
+    let c = bars[bars.count - 61], d = bars[bars.count - 46]
+    let e = bars[bars.count - 32], f = bars[bars.count - 14]
+    let book = PortfolioSnapshot(trades: [
+        "1": fill(c.time, price: c.close),
+        "2": fill(d.time, price: d.close, side: "SLD", result: (d.close - c.close) * 5 - 1.24),
+        "3": fill(e.time, price: e.close, side: "SLD"),
+        "4": fill(f.time, price: f.close, result: (e.close - f.close) * 5 - 1.24)
+    ], balancesAt: time, tradesAt: time)
+    portfolio.receive(BrokerEvent(id: portfolio.requestID, kind: "portfolio", portfolio: book))
+    view.account = portfolio.overlay(for: mes)
+    try render(view, "portfolio-matched")
+    try #require(view.accountTradeMarks.count == 2)
+    let left = view.accountTradeMarks[0], right = view.accountTradeMarks[1]
+    #expect(left.range.start.x < left.range.end.x && left.contains(left.range.end))
+    #expect(!left.contains(right.range.end) && view.exitHandles.isEmpty)
+    view.configure(bars, price: nil, instrument: mes, interval: .five, compact: false, dark: true, indicators: indicators)
+    try render(view, "portfolio-matched-dark")
+    let hoverWindow = NSWindow(contentRect: view.frame, styleMask: .titled, backing: .buffered, defer: false)
+    hoverWindow.contentView?.addSubview(view)
+    let hover = try #require(NSEvent.mouseEvent(with: .mouseMoved, location: view.convert(left.range.start, to: nil),
+        modifierFlags: [], timestamp: 0, windowNumber: hoverWindow.windowNumber, context: nil,
+        eventNumber: 1, clickCount: 1, pressure: 1))
+    view.mouseMoved(with: hover)
+    try render(view, "portfolio-matched-hover")
+    view.mouseExited(with: hover)
+    view.removeFromSuperview()
+    view.account = original
+    view.configure(bars, price: nil, instrument: mes, interval: .five, compact: false, dark: false, indicators: indicators)
     view.drawing.choose(.long)
     #expect(view.drawing.down(CGPoint(x: 90, y: 235), snap: false, clicks: 1))
     view.drawing.up(CGPoint(x: 360, y: 304), snap: false)

@@ -2,7 +2,8 @@ import SwiftUI
 
 extension StudioModel {
     func quickTrade(account: PracticeAccount, instrument: Instrument, size: Int, limit: Double?, now: Date) throws {
-        guard settings.oneClickPaper, practice.visible, current.overview == nil,
+        guard settings.oneClickPaper, practice.visible, practice.quickUnlocked, practice.selected?.id == account.id,
+              current.overview == nil,
               store.instrument.id == instrument.id else { throw PracticeAccount.Failure.changed }
         guard let quote = store.practiceQuote(at: now) else { throw PracticeAccount.Failure.quote }
         try practice.manual(account: account.id, quote: quote, size: size, expected: account.positions[instrument.id],
@@ -18,6 +19,8 @@ struct QuickPaperTrade: View {
     @State private var limit = ""
     @State private var useLimit = false
     @State private var message = ""
+    @State private var confirmUnlock = false
+    private var unlocked: Bool { model.settings.oneClickPaper && model.practice.quickUnlocked }
     private var size: Int { Int(quantity).flatMap { (1...1_000_000).contains($0) ? $0 : nil } ?? 0 }
     private var price: Double? { useLimit ? Double(limit) ?? -1 : nil }
 
@@ -25,26 +28,49 @@ struct QuickPaperTrade: View {
         TimelineView(.periodic(from: .now, by: 1)) { tick in
             let quote = model.store.practiceQuote(at: tick.date)
             let blocked = blockReason(quote)
-            HStack(spacing: 8) {
-                Text("Iris Paper").foregroundStyle(.tint).bold()
-                Text(account.name).frame(maxWidth: 105, alignment: .leading).help(account.name)
+            HStack(spacing: 6) {
+                Text("Iris Paper").foregroundStyle(.tint).bold().fixedSize()
+                Picker("Virtual account", selection: Binding(get: { account.id }, set: model.practice.select)) {
+                    ForEach(model.practice.accounts) { row in Text(row.name).tag(row.id) }
+                }.labelsHidden().frame(minWidth: 80, idealWidth: 105, maxWidth: useLimit ? 100 : 130).help(account.name)
                 Divider().frame(height: 17)
-                Text(instrument.symbol).bold()
+                Text(instrument.symbol).bold().fixedSize()
                 Picker("Order", selection: $useLimit) {
                     Text("Market").tag(false)
                     Text("Limit").tag(true)
                 }.labelsHidden().pickerStyle(.segmented).fixedSize()
                 if useLimit {
-                    TextField("Limit price", text: $limit).frame(width: 82)
+                    TextField("Limit price", text: $limit).frame(width: 78)
                 }
                 Text("Qty").foregroundStyle(.secondary)
                 TextField("Quantity", text: $quantity).frame(width: 50)
+                Button {
+                    if unlocked { model.practice.quickUnlocked = false }
+                    else if model.settings.oneClickPaper { model.practice.quickUnlocked = true }
+                    else { confirmUnlock = true }
+                    message = ""
+                } label: {
+                    Label(unlocked ? "Lock" : "Unlock", systemImage: unlocked ? "lock.open.fill" : "lock.fill")
+                        .foregroundStyle(unlocked ? Color.orange : Color.primary)
+                }
+                .fixedSize()
+                .help(unlocked ? "Lock one-click orders for this virtual account" : "Unlock simulated Buy and Sell without further confirmation")
+                .alert("Enable one-click Iris Paper trading?", isPresented: $confirmUnlock) {
+                    Button("Enable and unlock") {
+                        guard model.practice.visible, model.practice.selected?.id == account.id else { return }
+                        model.settings.oneClickPaper = true
+                        model.practice.quickUnlocked = true
+                    }
+                    Button("Cancel", role: .cancel) {}
+                } message: {
+                    Text("Buy and Sell immediately simulate orders in \(account.name). This enables one-click trading in Settings. Switching accounts or restarting locks the bar again. No orders go to IBKR.")
+                }
                 Group {
                     button(buy: false)
                     button(buy: true)
-                }.disabled(blocked != nil)
-                let status = blocked ?? (message.isEmpty ? "Last  " + (quote.map { priceText($0.price) } ?? "—") : message)
-                Text(status).foregroundStyle(.secondary).help(status).truncationMode(.tail)
+                }.disabled(!unlocked || blocked != nil)
+                let status = !unlocked ? "Locked" : blocked ?? (message.isEmpty ? "Last  " + (quote.map { priceText($0.price) } ?? "—") : message)
+                Text(status).foregroundStyle(.secondary).help(status).truncationMode(.tail).layoutPriority(-1)
                 Spacer(minLength: 0)
             }.padding(.horizontal, 16).frame(height: 36)
                 .lineLimit(1).monospacedDigit().controlSize(.regular).textFieldStyle(.roundedBorder)
@@ -80,7 +106,7 @@ struct QuickPaperTrade: View {
                 }
             } catch let error as PracticeAccount.Failure { message = error.rawValue }
             catch { message = "Couldn’t save order" }
-        }.buttonStyle(.borderedProminent).tint(Color(nsColor: Ink.color(buy ? 0x00715f : 0xbc2344)))
+        }.buttonStyle(.borderedProminent).tint(Color(nsColor: Ink.color(buy ? 0x00715f : 0xbc2344))).fixedSize()
             .help("Simulate \(buy ? "buying" : "selling") \(size) \(instrument.symbol) in \(account.name) without confirmation.")
     }
 }

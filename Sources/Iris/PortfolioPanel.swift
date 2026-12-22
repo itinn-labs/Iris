@@ -11,12 +11,6 @@ struct PortfolioPanel: View {
     private var inPaper: Bool { portfolio.isPaper }
     @State private var practiceSheet: PracticeSheet?
     private var practice: IrisPaper { model.practice }
-    private var mode: Binding<Int> {
-        Binding(get: { practice.visible ? 2 : (paper.selected ? 1 : 0) }, set: { choice in
-            practice.visible = choice == 2
-            paper.selected = choice == 1
-        })
-    }
     @State private var height: CGFloat = 218
     @GestureState private var lift: CGFloat = 0
 
@@ -32,10 +26,10 @@ struct PortfolioPanel: View {
                 .onEnded { height = min(maxHeight, max(145, min(height, maxHeight) - $0.translation.height)) })
             .help("Drag to resize the portfolio")
             HStack(spacing: 8) {
-                Picker("Connection", selection: mode) {
-                    Text("Read only").tag(0)
-                    Text(paper.armed ? "IBKR Paper •" : "IBKR Paper").tag(1)
-                    Text(practice.runs.isEmpty ? "Iris Paper" : "Iris Paper •").tag(2)
+                Picker("Connection", selection: Binding(get: { model.portfolioMode }, set: { model.portfolioMode = $0 })) {
+                    Text("Read only").tag(StudioModel.PortfolioMode.readOnly)
+                    Text(paper.armed ? "IBKR Paper •" : "IBKR Paper").tag(StudioModel.PortfolioMode.brokerPaper)
+                    Text(practice.runs.isEmpty ? "Iris Paper" : "Iris Paper •").tag(StudioModel.PortfolioMode.irisPaper)
                 }.labelsHidden().pickerStyle(.segmented).fixedSize()
                 if practice.visible {
                     PracticeHeader(model: model, sheet: $practiceSheet)
@@ -106,7 +100,7 @@ struct PortfolioPanel: View {
                             Text("Connect to view balances, positions and recent trades.")
                             HStack {
                                 Button("Connect to IBKR…", action: connect)
-                                Button("Use Iris Paper") { mode.wrappedValue = 2 }
+                                Button("Use Iris Paper") { model.portfolioMode = .irisPaper }
                                     .help("Practice locally on this Mac without a broker login")
                             }
                         }

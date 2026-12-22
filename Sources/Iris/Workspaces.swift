@@ -126,6 +126,18 @@ final class StudioModel {
     let portfolio = PortfolioStore()
     let paper: PaperSession
     let practice: IrisPaper
+    enum PortfolioMode: String { case readOnly, brokerPaper, irisPaper }
+    var portfolioMode: PortfolioMode {
+        get { practice.visible ? .irisPaper : (paper.selected ? .brokerPaper : .readOnly) }
+        set {
+            practice.visible = newValue == .irisPaper
+            paper.selected = newValue == .brokerPaper
+            defaults.set(newValue.rawValue, forKey: "portfolioMode")
+        }
+    }
+    var tradesHidden: Bool {
+        didSet { defaults.set(tradesHidden, forKey: "hideChartTrades") }
+    }
     @ObservationIgnored private var practiceFeeds: [PracticeFeedKey: MarketStore] = [:]
     @ObservationIgnored private var practiceUsers: [PracticeFeedKey: [UUID]] = [:]
     @ObservationIgnored private var preloadTask: Task<Void, Never>?
@@ -133,30 +145,27 @@ final class StudioModel {
     @ObservationIgnored private var warmed = [Preload: Date]()
 
     func accountOverlay(for instrument: Instrument) -> AccountOverlay {
+        if tradesHidden { return AccountOverlay(hidden: true) }
         let provider = providers.provider(for: instrument)
         if provider == .csv || provider == .marketData { return AccountOverlay() }
-        if provider == .demo {
+        let simulated = provider == .demo || store.connection == .demo
+        switch portfolioMode {
+        case .readOnly:
+            return simulated ? AccountOverlay() : portfolio.overlay(for: instrument)
+        case .brokerPaper:
+            guard paper.connected, !simulated else { return AccountOverlay() }
+            var result = paper.portfolio.overlay(for: instrument)
+            if let position = paper.chartPosition(for: instrument, at: .now) {
+                result.editable = .ibkr(position)
+            }
+            return result
+        case .irisPaper:
             var result = AccountOverlay()
-            if practice.visible && practice.showChart {
-                practice.addOverlay(to: &result, instrument: instrument, source: .demo)
+            if practice.showChart {
+                practice.addOverlay(to: &result, instrument: instrument, source: simulated ? .demo : .live)
             }
             return result
         }
-        var result = portfolio.overlay(for: instrument)
-        if paper.connected && store.connection != .demo {
-            let second = paper.portfolio.overlay(for: instrument)
-            result.holdings += second.holdings
-            result.orders += second.orders
-            result.fills += second.fills
-            if !practice.visible, let position = paper.chartPosition(for: instrument, at: .now) {
-                result.editable = .ibkr(position)
-            }
-            if paper.selected || result.focus == nil { result.focus = second.focus ?? result.focus }
-        }
-        if practice.visible && practice.showChart {
-            practice.addOverlay(to: &result, instrument: instrument, source: store.connection == .demo ? .demo : .live)
-        }
-        return result
     }
 
     private(set) var workspaces: [Workspace]
@@ -183,7 +192,13 @@ final class StudioModel {
         self.defaults = defaults
         self.paper = paper
         self.startBroker = startBroker
-        practice = IrisPaper(url: practiceURL ?? (defaults === UserDefaults.standard ? IrisPaper.file : nil))
+        tradesHidden = defaults.bool(forKey: "hideChartTrades")
+        let mode = PortfolioMode(rawValue: defaults.string(forKey: "portfolioMode") ?? "")
+        let desk = IrisPaper(url: practiceURL ?? (defaults === UserDefaults.standard ? IrisPaper.file : nil), defaults: defaults)
+        // Earlier builds saved the opt-in and account but not the selected tab.
+        desk.visible = mode == .irisPaper || (mode == nil && defaults.bool(forKey: "oneClickPaper") && desk.selected != nil)
+        paper.selected = mode == .brokerPaper
+        practice = desk
         settings = AppSettings(defaults: defaults)
         self.providers = providers ?? DataProviders(defaults: defaults)
         drawings = DrawingBook(defaults: defaults)

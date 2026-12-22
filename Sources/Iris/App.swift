@@ -1,6 +1,16 @@
 import AppKit
 import SwiftUI
 
+enum IrisVersion {
+    static let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "Dev"
+    static let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "–"
+    static var badge: String { "v\(version) (b\(build))" }
+    static var releases: URL {
+        let fragment = Int(build).map { "#build-\($0)" } ?? ""
+        return URL(string: "https://iris.itinn.eu/releases" + fragment)!
+    }
+}
+
 @main
 struct Iris {
     @MainActor static func main() {
@@ -54,9 +64,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         NSApp.setActivationPolicy(.accessory)
         observePower(NSWorkspace.shared.notificationCenter)
         makeMenu()
+        AppUpdates.shared.start(practice: model.practice)
+        settings.usage.record(.launch)
         if firstLaunch { model.prepareFirstChart() }
         setupQuickChart()
-        if settings.openStudio || CommandLine.arguments.contains("--studio") { openStudio() }
+        if settings.openStudio || CommandLine.arguments.contains("--studio") { presentStudio() }
         else if firstLaunch { showWelcome() }
         if settings.connectAtLaunch { model.connect(host: model.host, port: model.port, openGateway: true) }
         refreshLoop = Task { [weak self] in
@@ -148,7 +160,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 self?.settings.page = page
                 self?.openSettings()
             }
-            let window = NSWindow(contentViewController: NSHostingController(rootView: welcome))
+            let host = NSHostingController(rootView: welcome)
+            // The welcome banner already makes room for the transparent title bar.
+            host.safeAreaRegions = []
+            let window = NSWindow(contentViewController: host)
             window.styleMask = [.titled, .closable, .fullSizeContentView]
             window.title = "Welcome to Iris"
             window.titleVisibility = .hidden
@@ -180,11 +195,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         NSApp.activate()
     }
 
-    @objc private func checkForUpdates() {
-        guard let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String,
-              let number = Int(build),
-              let url = URL(string: "http://127.0.0.1:4179/releases#build-\(number)") else { return }
-        NSWorkspace.shared.open(url)
+    @objc func checkForUpdates() {
+        popover.performClose(nil)
+        AppUpdates.shared.check()
     }
 
     @objc func openSettings() {
@@ -208,10 +221,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     @objc func togglePopover() {
         guard let button = item.button else { return }
         if popover.isShown { popover.performClose(nil) }
-        else { popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY) }
+        else {
+            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+            if popover.isShown { settings.usage.record(.quick) }
+        }
     }
 
     @objc func openStudio() {
+        settings.usage.record(.studio)
+        presentStudio()
+    }
+
+    private func presentStudio() {
         welcomeWindow?.close()
         popover.performClose(nil)
         if studio == nil {
@@ -333,7 +354,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
-        menuItem.action != #selector(chooseDrawing(_:)) || drawingTarget != nil
+        if menuItem.action == #selector(checkForUpdates) {
+            return !AppUpdates.shared.configured || AppUpdates.shared.canCheck
+        }
+        return menuItem.action != #selector(chooseDrawing(_:)) || drawingTarget != nil
     }
 
     @objc private func chooseDrawing(_ sender: NSMenuItem) {
@@ -352,9 +376,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
         let app = menu("Iris")
         app.addItem(withTitle: "About Iris", action: #selector(about), keyEquivalent: "").target = self
-        if ProcessInfo.processInfo.environment["IRIS_LOCAL_PREVIEW"] == "1" {
-            app.addItem(withTitle: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: "").target = self
-        }
+        app.addItem(withTitle: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: "").target = self
         app.addItem(withTitle: "Welcome to Iris…", action: #selector(showWelcome), keyEquivalent: "").target = self
         app.addItem(.separator())
         app.addItem(withTitle: "Settings…", action: #selector(openSettings), keyEquivalent: ",").target = self

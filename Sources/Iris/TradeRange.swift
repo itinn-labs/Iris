@@ -1,21 +1,36 @@
 import AppKit
 
-struct PracticeTrade: Equatable {
+struct AccountTrade: Equatable {
     let entry: BrokerFill
     let exit: BrokerFill?
-    let stop, target, pnl: Double?
+    let stop, target: Double?
+    var pnl: Double?
+    var closedSize: Double?
+    var averageEntry: Double?
 
     var summary: String {
         let side = entry.buy ? "▲" : "▼"
-        let basis = entry.reported == "Average" ? "avg " : ""
+        let basis = averageEntry != nil || entry.reported == "Average" ? "avg " : ""
         let end = exit.map { priceText($0.price) } ?? "Open"
         let value = pnl.map { ($0 > 0 ? "+" : "") + priceText($0 == 0 ? 0 : $0) } ?? "—"
-        return "\(side) \(basis)\(priceText(entry.price)) → \(end)  ·  \(value) \(entry.contract.currency)"
+        let broker = entry.contract.practiceSource == nil
+        let source = broker ? (entry.paper == true ? "IB Paper" : "IB") : "Iris"
+        let unit = broker ? "P&L" : entry.contract.currency
+        return "\(source) \(side) \(basis)\(priceText(averageEntry ?? entry.price)) → \(end)  ·  \(value) \(unit)"
     }
 
     func details(zone: TimeZone) -> [String] {
         let format = Date.FormatStyle(date: .abbreviated, time: .standard, timeZone: zone)
         func stamp(_ fill: BrokerFill) -> String { Date(timeIntervalSince1970: Double(fill.time)).formatted(format) }
+        if entry.contract.practiceSource == nil {
+            let source = entry.paper == true ? "IBKR Paper" : "IBKR"
+            let size = closedSize.map { $0.formatted(.number.precision(.fractionLength(0...8))) + " closed" } ?? "Open"
+            let start = averageEntry == nil ? "Entry" : "First fill"
+            let status = exit.map { "Exit \(stamp($0))  ·  " + (pnl == nil ? "P&L unavailable" : "IBKR realized P&L") }
+                ?? "Open · IBKR unrealized P&L"
+            return ["\(source)  ·  \(entry.buy ? "Long" : "Short")  ·  \(size)", summary,
+                    "\(start) \(priceText(entry.price))  ·  \(stamp(entry))", status]
+        }
         let status = exit.map { "\($0.reported) · \(stamp($0)) · Net" } ?? "Open · Gross P&L"
         let levels = TradeRange.levels(entry: entry.price, stop: stop, target: target)
         return ["Iris Paper  ·  \(entry.buy ? "Long" : "Short")  ·  \(stamp(entry))", summary, levels, status]
@@ -44,7 +59,7 @@ struct TradeRange {
                       height: prices.max()! - prices.min()!)
     }
 
-    func paint(_ cg: CGContext, dark: Bool) {
+    func paint(_ cg: CGContext, dark: Bool, realized: Double? = nil) {
         let box = rect
         cg.saveGState()
         defer { cg.restoreGState() }
@@ -56,6 +71,12 @@ struct TradeRange {
             cg.strokePath()
         }
         cg.setLineDash(phase: 0, lengths: [])
+        if stopY == nil, targetY == nil, let realized, realized != 0 {
+            // Show the actual move when protective levels are unknown.
+            let tint = Ink.color(realized > 0 ? 0x16b397 : 0xe64964)
+            cg.setFillColor(tint.withAlphaComponent(dark ? 0.15 : 0.10).cgColor)
+            cg.fill(box)
+        }
         for (price, color) in [(targetY, Ink.color(dark ? 0x37d6b1 : 0x008468)),
                                (stopY, Ink.color(dark ? 0xff778d : 0xd93151))] {
             guard let price else { continue }
@@ -68,12 +89,11 @@ struct TradeRange {
     }
 }
 
-struct PracticeMark {
-    let trade: PracticeTrade
+struct AccountTradeMark {
+    let trade: AccountTrade
     let range: TradeRange
-    var badge: CGRect = .null
 
-    init?(_ trade: PracticeTrade, scale: DrawingScale, indices: ClosedRange<Int>) {
+    init?(_ trade: AccountTrade, scale: DrawingScale, indices: ClosedRange<Int>) {
         func index(_ fill: BrokerFill) -> Int? {
             fill.index(in: scale.bars, instrument: scale.instrument, interval: scale.interval)
         }
@@ -84,7 +104,8 @@ struct PracticeMark {
         } else { end = scale.bars.count - 1 }
         guard end >= indices.lowerBound else { return nil }
         let first = index(trade.entry)
-        guard first != nil || trade.entry.time < scale.bars[0].time else { return nil }
+        guard first != nil || (trade.entry.contract.practiceSource != nil && trade.entry.time < scale.bars[0].time)
+        else { return nil }
         let begin = first ?? -1
         guard begin <= end, begin <= indices.upperBound else { return nil }
         func x(_ i: Int) -> CGFloat { scale.lastX - CGFloat(scale.bars.count - 1 - i) * scale.spacing }
@@ -95,10 +116,10 @@ struct PracticeMark {
                            stopY: trade.stop.map(y), targetY: trade.target.map(y), spacing: scale.spacing)
     }
 
-    mutating func draw(_ cg: CGContext, badges: inout ChartBadges) {
-        let blue = Ink.color(badges.dark ? 0x94bdff : 0x214ea7)
+    func draw(_ cg: CGContext, dark: Bool) {
+        let blue = Ink.color(dark ? 0x94bdff : 0x214ea7)
         let color = (trade.pnl ?? 0) == 0 ? blue : (trade.pnl ?? 0) > 0 ?
-            Ink.color(badges.dark ? 0x4fe0be : 0x00715f) : Ink.color(badges.dark ? 0xff8795 : 0xc42244)
+            Ink.color(dark ? 0x4fe0be : 0x00715f) : Ink.color(dark ? 0xff8795 : 0xc42244)
         var a = range.start, b = range.end
         if trade.exit != nil && abs(a.x - b.x) < 12 {
             a.x -= 5
@@ -111,29 +132,18 @@ struct PracticeMark {
         cg.addLine(to: b)
         cg.strokePath()
         cg.setLineDash(phase: 0, lengths: [])
-        cg.setStrokeColor(Ink.surface(badges.dark).cgColor)
         let sign: CGFloat = trade.entry.buy ? 1 : -1
-        cg.setFillColor(blue.cgColor)
-        cg.move(to: CGPoint(x: a.x, y: a.y - 5 * sign))
-        cg.addLine(to: CGPoint(x: a.x + 5.5, y: a.y + 5 * sign))
-        cg.addLine(to: CGPoint(x: a.x - 5.5, y: a.y + 5 * sign))
-        cg.closePath()
-        cg.drawPath(using: .fillStroke)
+        ChartBadges.marker(cg, at: a, sign: sign, diamond: false, color: blue, dark: dark)
         guard trade.exit != nil else { return }
-        cg.setFillColor(color.cgColor)
-        cg.move(to: CGPoint(x: b.x, y: b.y - 5))
-        cg.addLine(to: CGPoint(x: b.x + 5, y: b.y))
-        cg.addLine(to: CGPoint(x: b.x, y: b.y + 5))
-        cg.addLine(to: CGPoint(x: b.x - 5, y: b.y))
-        cg.closePath()
-        cg.drawPath(using: .fillStroke)
-        let pin = badges.area.contains(b) ? b : a
-        let center = CGPoint(x: range.rect.midX, y: pin.y + (pin.y <= badges.area.midY ? -38 : 38))
-        badge = badges.label(trade.summary, pin: pin, center: center, ink: color, cg: cg, allowMargins: true) ?? .null
+        ChartBadges.marker(cg, at: b, sign: sign, diamond: true, color: color, dark: dark)
+    }
+
+    func contains(_ point: CGPoint) -> Bool {
+        range.rect.insetBy(dx: -10, dy: -9).contains(point)
     }
 
     func inspect(_ point: CGPoint, area: CGRect, dark: Bool, zone: TimeZone, cg: CGContext) -> Bool {
-        guard area.contains(point), badge.contains(point) || range.rect.insetBy(dx: -7, dy: -9).contains(point) else { return false }
+        guard area.contains(point), contains(point) else { return false }
         let font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
         let rows = trade.details(zone: zone)
         let width = min(area.width - 8, ceil(rows.map { ($0 as NSString).size(withAttributes: [.font: font]).width }.max()!) + 22)

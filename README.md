@@ -17,9 +17,13 @@ Start with Demo to explore synthetic prices without signing in. Import your own 
 
 **Live IBKR accounts are read-only.** Iris Paper simulates orders locally. The separate IBKR Paper feature requires a paper login and manual authorization. Strategies cannot place broker orders. Simulations are hypothetical.
 
+## Updating Iris
+
+For 0.1.0, download the new ZIP from the [Iris product page](https://iris.itinn.eu/), quit Iris and replace the old app. Keep your existing Application Support folder. Starting in 0.1.1, official builds check a signed Sparkle feed daily. In **Settings → Updates**, choose Stable or Experimental, turn daily checks on or off or opt into automatic installation. [Update details](GUIDE.md#updates)
+
 ## Build and run
 
-Use macOS 14 or newer, full Xcode with Swift 6, Go 1.26.5 or newer, and the Protocol Buffers compiler. With Homebrew, install the last two using `brew install go protobuf`. The build fetches pinned Go modules and [regenerates broker message code](Bridge/README.md).
+Use macOS 14 or newer, full Xcode with Swift 6, Go 1.26.5 or newer, and the Protocol Buffers compiler. With Homebrew, install the last two using `brew install go protobuf`. The build fetches the pinned Sparkle framework and Go modules and [regenerates broker message code](Bridge/README.md).
 
 ```sh
 git clone https://github.com/itinn-labs/Iris.git

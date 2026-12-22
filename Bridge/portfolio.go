@@ -88,6 +88,7 @@ type accountOrder struct {
 type cost struct {
 	Fee         *float64 `json:"fee"`
 	FeeCurrency string   `json:"feeCurrency"`
+	Realized    *float64 `json:"realized,omitempty"`
 }
 
 type execution struct {
@@ -493,7 +494,7 @@ func (f *feed) CommissionAndFeesReport(r ib.CommissionAndFeesReport) {
 	if p.account == "" {
 		return
 	}
-	v := cost{number(r.CommissionAndFees), r.Currency}
+	v := cost{number(r.CommissionAndFees), r.Currency, number(r.RealizedPNL)}
 	p.fees[r.ExecID] = v
 	key := executionKey(r.ExecID)
 	if p.revisions[key] == r.ExecID && p.view.Trades[key] != nil {

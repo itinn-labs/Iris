@@ -8,8 +8,16 @@
     <key>CFBundleExecutable</key><string>Iris</string>
     <key>CFBundleIconFile</key><string>Iris.icns</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>0.1.0</string>
-    <key>CFBundleVersion</key><string>8</string>
+    <key>CFBundleShortVersionString</key><string>0.1.1</string>
+    <key>CFBundleVersion</key><string>13</string>
+    <key>SUEnableAutomaticChecks</key><true/>
+    <key>SUAutomaticallyUpdate</key><false/>
+    <key>SUScheduledCheckInterval</key><integer>86400</integer>
+    <key>SUEnableSystemProfiling</key><false/>
+    <key>SURequireSignedFeed</key><true/>
+    <key>SURequireFeedBundleIdentifier</key><true/>
+    <key>SUVerifyUpdateBeforeExtraction</key><true/>
+    <key>SUAllowsPackageUpdates</key><false/>
     <key>NSHumanReadableCopyright</key><string>© 2026 itinn s.r.o.</string>
     <key>LSApplicationCategoryType</key><string>public.app-category.finance</string>
     <key>LSMinimumSystemVersion</key><string>14.0</string>

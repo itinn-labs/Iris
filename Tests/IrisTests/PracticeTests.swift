@@ -15,6 +15,16 @@ private func plan(_ config: StrategyConfiguration, time: Int) -> ForwardPlan {
                 hours: .extended, strategy: config, quantity: 1, started: time)
 }
 
+@Test @MainActor func updateRestartActivityAcrossAccounts() throws {
+    let desk = IrisPaper(url: nil)
+    #expect(!AppUpdates.hasActivity(desk))
+    var open = account("Open")
+    try open.fill(quote(100), size: 1, at: start, reason: "Manual")
+    #expect(desk.create(open))
+    #expect(desk.create(account("Selected")))
+    #expect(AppUpdates.hasActivity(desk))
+}
+
 @Test @MainActor func practiceRestingLimitsSurviveRestartAndRespectStops() throws {
     let url = URL.temporaryDirectory.appending(path: UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: url) }
@@ -81,6 +91,10 @@ private func plan(_ config: StrategyConfiguration, time: Int) -> ForwardPlan {
     model.settings.oneClickPaper = true
     #expect(AppSettings(defaults: defaults).oneClickPaper)
     #expect(throws: PracticeAccount.Failure.changed) {
+        try model.quickTrade(account: a, instrument: mes, size: 1, limit: nil, now: .now)
+    }
+    model.practice.quickUnlocked = true
+    #expect(throws: PracticeAccount.Failure.changed) {
         try model.quickTrade(account: a, instrument: qqq, size: 1, limit: nil, now: .now)
     }
     try model.quickTrade(account: a, instrument: mes, size: 1, limit: nil, now: .now)
@@ -88,6 +102,59 @@ private func plan(_ config: StrategyConfiguration, time: Int) -> ForwardPlan {
         try model.quickTrade(account: a, instrument: mes, size: 1, limit: nil, now: .now)
     }
     #expect(model.practice.selected?.fills.count == 1 && !model.paper.armed && model.portfolio.snapshot == nil)
+}
+
+@Test @MainActor func paperModePersistsButUnlockDoesNot() throws {
+    let suite = UUID().uuidString
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    let file = URL.temporaryDirectory.appending(path: suite)
+    defer { defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: file) }
+    let model = StudioModel(defaults: defaults, practiceURL: file)
+    defer { model.stop() }
+    let a = account("First", .demo)
+    var b = account("Second", .demo)
+    try b.fill(quote(100, start, qqq, .demo), size: 1, at: start, reason: "Manual")
+    try b.fill(quote(102, start + 300, qqq, .demo), size: -1, at: start + 300, reason: "Manual")
+    #expect(model.practice.create(a))
+    #expect(model.practice.create(b))
+    model.portfolioMode = .irisPaper
+    model.settings.oneClickPaper = true
+    model.practice.quickUnlocked = true
+    model.practice.select(a.id)
+    #expect(!model.practice.quickUnlocked)
+    model.practice.select(b.id)
+    model.practice.quickUnlocked = true
+    model.portfolio.expanded = false
+    #expect(model.accountOverlay(for: qqq).accountTrades.count == 1)
+    let original = try Data(contentsOf: file)
+    let restored = StudioModel(defaults: defaults, practiceURL: file)
+    defer { restored.stop() }
+    #expect(restored.portfolioMode == .irisPaper && restored.practice.selected?.id == b.id)
+    #expect(!restored.practice.quickUnlocked && restored.settings.oneClickPaper)
+    #expect(!restored.paper.armed && !restored.paper.connected)
+    #expect(restored.accountOverlay(for: qqq).accountTrades.count == 1)
+    restored.practice.quickUnlocked = true
+    restored.portfolioMode = .readOnly
+    #expect(!restored.practice.quickUnlocked)
+    #expect(restored.accountOverlay(for: qqq) == AccountOverlay())
+    restored.tradesHidden = true
+    #expect(restored.accountOverlay(for: qqq) == AccountOverlay(hidden: true))
+    restored.tradesHidden = false
+    #expect(restored.accountOverlay(for: qqq) == AccountOverlay())
+    defaults.removeObject(forKey: "portfolioMode")
+    let legacy = StudioModel(defaults: defaults, practiceURL: file)
+    defer { legacy.stop() }
+    #expect(legacy.portfolioMode == .irisPaper && !legacy.practice.quickUnlocked)
+    restored.practice.showChart = false
+    restored.tradesHidden = true
+    restored.portfolioMode = .brokerPaper
+    let last = StudioModel(defaults: defaults, practiceURL: file)
+    defer { last.stop() }
+    #expect(last.portfolioMode == .brokerPaper && !last.paper.armed && !last.paper.connected)
+    #expect(!last.practice.showChart && last.tradesHidden)
+    last.tradesHidden = false
+    #expect(last.accountOverlay(for: qqq).accountTrades.isEmpty)
+    #expect(try Data(contentsOf: file) == original)
 }
 
 @Test @MainActor func practiceLimitsRespectRolloverAndRecheckBalance() throws {
@@ -119,11 +186,11 @@ private func plan(_ config: StrategyConfiguration, time: Int) -> ForwardPlan {
     #expect(desk.create(restored))
     var overlay = AccountOverlay()
     desk.addOverlay(to: &overlay, instrument: qqq, source: .live)
-    try #require(overlay.practiceTrades.count == 2)
-    let exit = overlay.practiceTrades[0]
+    try #require(overlay.accountTrades.count == 2)
+    let exit = overlay.accountTrades[0]
     #expect(exit.entry.price == 102 && exit.exit?.price == 101 && exit.pnl == 0.98)
     #expect(exit.stop == nil && exit.target == nil && !exit.details(zone: .gmt)[2].contains("R:R"))
-    #expect(overlay.practiceTrades[1].exit == nil && overlay.holdings.first?.quantity == -3)
+    #expect(overlay.accountTrades[1].exit == nil && overlay.holdings.first?.quantity == -3)
 }
 
 @Test @MainActor func practiceRejectsOlderMarksAndPreEntryStops() throws {
@@ -403,8 +470,11 @@ private func plan(_ config: StrategyConfiguration, time: Int) -> ForwardPlan {
     try render(PracticeEditor(model: model, action: .create), "practice-create")
     #expect(practice.create(account))
     try render(PracticeEditor(model: model, action: .trade), "practice-order")
+    try render(QuickPaperTrade(model: model, account: account, instrument: mes), "practice-locked", height: 36, dark: true)
     model.settings.oneClickPaper = true
+    practice.quickUnlocked = true
     try render(QuickPaperTrade(model: model, account: account, instrument: mes), "practice-quick", height: 36)
+    practice.quickUnlocked = false
     model.settings.oneClickPaper = false
     try practice.manual(account: account.id, quote: quote(100, now, qqq, .demo), size: -2, expected: nil, limit: 105, at: now)
     let order = try #require(practice.selected?.limits?["QQQ"])
@@ -609,14 +679,14 @@ private func plan(_ config: StrategyConfiguration, time: Int) -> ForwardPlan {
     #expect(desk.create(history))
     desk.observe(q, now: now, account: history.id)
     try render("practice-ranges")
-    try #require(chart.practiceMarks.count == 3)
-    let first = chart.practiceMarks[0]
+    try #require(chart.accountTradeMarks.count == 3)
+    let first = chart.accountTradeMarks[0]
     #expect(first.trade.summary.contains("+30.00 USD"))
     #expect(first.trade.details(zone: .gmt)[2].contains("1:2.00"))
-    #expect(first.range.start.x < first.range.end.x && !first.badge.isNull)
-    #expect(chart.practiceMarks[1].trade.pnl == -21.25)
-    #expect(!chart.practiceMarks[1].badge.isNull && !first.badge.intersects(chart.practiceMarks[1].badge))
-    #expect(chart.practiceMarks[2].trade.pnl == 25)
+    #expect(first.range.start.x < first.range.end.x && first.contains(first.range.start))
+    #expect(chart.accountTradeMarks[1].trade.pnl == -21.25)
+    #expect(!first.contains(chart.accountTradeMarks[1].range.end))
+    #expect(chart.accountTradeMarks[2].trade.pnl == 25)
     chart.mouseMoved(with: try event(first.range.start, .mouseMoved))
     try render("practice-ranges-hover", dark: true)
 }

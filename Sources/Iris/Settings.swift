@@ -3,7 +3,7 @@ import SwiftUI
 @MainActor @Observable
 final class AppSettings {
     enum Page: String, CaseIterable {
-        case general = "General", market = "Market Data", refresh = "Refresh", csv = "CSV Import"
+        case general = "General", market = "Market Data", refresh = "Refresh", csv = "CSV Import", updates = "Updates"
     }
     var page = Page.general
 
@@ -26,6 +26,7 @@ final class AppSettings {
         }
     }
 
+    let usage: Usage
     private let defaults: UserDefaults
     private(set) var favoriteIntervals: [Interval] {
         didSet { defaults.set(favoriteIntervals.map(\.rawValue), forKey: "favoriteIntervals") }
@@ -120,6 +121,7 @@ final class AppSettings {
 
     init(defaults: UserDefaults) {
         self.defaults = defaults
+        usage = Usage(defaults: defaults)
         favoriteIntervals = defaults.stringArray(forKey: "favoriteIntervals")?.compactMap(Interval.init(rawValue:)) ?? Interval.defaults
         customIntervals = defaults.stringArray(forKey: "customIntervals")?.compactMap(Interval.init(rawValue:)) ?? []
         favorites = defaults.stringArray(forKey: "favoriteSymbols") ?? []
@@ -264,6 +266,7 @@ struct SettingsView: View {
             case .market: ProviderSettings(model: model)
             case .refresh: RefreshSettingsView(model: model)
             case .csv: CSVImportView(model: model)
+            case .updates: UpdateSettings()
             }
         }
         .frame(width: 490, height: 560)
@@ -289,10 +292,19 @@ struct SettingsView: View {
                 }
                 .help("Show time left in the current candle beneath the price on the right axis, in the chart header, or both.")
                 Toggle("Open Iris Studio at launch", isOn: $settings.openStudio)
-                Toggle("One-click trading in Iris Paper", isOn: $settings.oneClickPaper)
-                    .help("Show Buy and Sell above the Studio chart for the selected virtual account. Simulate without a confirmation.")
+                Toggle("One-click trading in Iris Paper", isOn: Binding(get: { settings.oneClickPaper }, set: {
+                    settings.oneClickPaper = $0
+                    model.practice.quickUnlocked = false
+                }))
+                    .help("Allow one-click simulated orders. Unlock the Iris Paper bar in Studio for the current virtual account.")
                 Toggle("Connect to IBKR at launch", isOn: $settings.connectAtLaunch)
                     .help("Use your last IBKR app and port. Iris opens IB Gateway if selected. Sign in directly with IBKR.")
+            }
+            Section("Privacy") {
+                UsageChoice(usage: settings.usage)
+                Text("Reports are kept for 30 days. Turning this off removes the ID from this Mac.")
+                    .font(.caption).foregroundStyle(.secondary)
+                Link("Read the privacy notice", destination: URL(string: "https://iris.itinn.eu/privacy")!)
             }
             Section("Menu bar") {
                 Toggle("Show price", isOn: $settings.showPrice)

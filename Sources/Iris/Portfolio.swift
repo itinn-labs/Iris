@@ -1,7 +1,7 @@
 import Foundation
 import Observation
 
-struct BrokerListing: Decodable, Equatable {
+struct BrokerListing: Decodable, Hashable {
     let contractID: Int
     let symbol, local, kind, currency, venue, expiry: String
 
@@ -49,7 +49,7 @@ struct BrokerOrder: Decodable, Equatable {
     var paper: Bool?
 }
 
-struct BrokerFill: Decodable, Equatable {
+struct BrokerFill: Decodable, Hashable {
     let contract: BrokerListing
     let time: Int
     let reported, side, exchange: String
@@ -57,6 +57,14 @@ struct BrokerFill: Decodable, Equatable {
     let fee: Double?
     let feeCurrency: String
     var paper: Bool?
+    var realized: Double?
+
+    // A missing report and a break-even close can both arrive as zero.
+    // Keep an ambiguous amount unknown even when quantities reconcile.
+    var reportedResult: Double? {
+        guard let realized, realized.isFinite, realized != 0 else { return nil }
+        return realized
+    }
 
     var buy: Bool { side == "BOT" || side == "BUY" }
     var action: String { buy ? "Buy" : (side == "SLD" || side == "SELL" ? "Sell" : side) }
@@ -96,15 +104,82 @@ struct PortfolioSnapshot: Decodable {
 
     var positions: [Holding] { holdings.values.sorted { $0.contract.title < $1.contract.title } }
     var fills: [BrokerFill] { trades.sorted { ($0.value.time, $0.key) > ($1.value.time, $1.key) }.map(\.value) }
+
+    var readyToMatch: Bool { balancesAt > 0 && tradesAt > 0 && warning.isEmpty }
+
+    // Each snapshot belongs to one account. Work back from the broker's position
+    // so a sell against yesterday's holding isn't mistaken for a new short.
+    func matchedTrades(_ newestFirst: [BrokerFill]) -> [AccountTrade] {
+        guard readyToMatch else { return [] }
+        let groups = Dictionary(grouping: newestFirst.reversed()) { $0.contract.contractID }
+        return groups.flatMap { id, fills -> [AccountTrade] in
+            guard id > 0, let first = fills.first, let listing = first.contract.instrument?.id,
+                  fills.allSatisfy({ $0.contract.instrument?.id == listing && $0.contract.expiry == first.contract.expiry &&
+                      $0.contract.practiceSource == nil && $0.paper == first.paper && $0.time > 0 &&
+                      ($0.buy || $0.action == "Sell") && $0.quantity > 0 && $0.quantity.isFinite && $0.price.isFinite })
+            else { return [] }
+            let holding = holdings[String(id)]
+            if let holding, holding.contract.contractID != id || holding.contract.expiry != first.contract.expiry {
+                return []
+            }
+            func signed(_ fill: BrokerFill) -> Double { fill.buy ? fill.quantity : -fill.quantity }
+            var position = (holding?.quantity ?? 0) - fills.reduce(0) { $0 + signed($1) }
+            let startedFlat = abs(position) < 1e-9
+            var entry: BrokerFill?
+            var average: Double?
+            var result: [AccountTrade] = []
+            // Timestamps have second precision. Opposite sides within the same
+            // second have no trustworthy sequence, even if execution IDs sort.
+            let ambiguous = Set(zip(fills, fills.dropFirst()).compactMap { a, b in
+                a.time == b.time && a.buy != b.buy ? a.time : nil
+            })
+            for fill in fills {
+                let before = abs(position) < 1e-9 ? 0 : position
+                position = before + signed(fill)
+                if abs(position) < 1e-9 { position = 0 }
+                if ambiguous.contains(fill.time) {
+                    entry = nil
+                    average = nil
+                    continue
+                }
+                if before == 0 || (before > 0) == fill.buy {
+                    // A realized amount on an apparent opening means the
+                    // position and execution snapshots disagree. Wait for sync.
+                    guard fill.reportedResult == nil else { return [] }
+                    if before == 0 {
+                        entry = fill
+                        average = nil
+                    } else if let entry {
+                        average = ((average ?? entry.price) * abs(before) + fill.price * fill.quantity) / abs(position)
+                    }
+                    continue
+                }
+                if let entry, startedFlat || fill.reportedResult != nil {
+                    result.append(AccountTrade(entry: entry, exit: fill, stop: nil, target: nil, pnl: fill.reportedResult,
+                                               closedSize: min(abs(before), fill.quantity), averageEntry: average))
+                }
+                if position == 0 || (position > 0) != (before > 0) {
+                    // One execution can close a position and open the opposite side.
+                    entry = position == 0 ? nil : fill
+                    average = nil
+                }
+            }
+            if let entry, holding != nil, abs(position) > 0 {
+                result.append(AccountTrade(entry: entry, exit: nil, stop: nil, target: nil, pnl: nil, averageEntry: average))
+            }
+            return result
+        }.sorted { ($0.exit?.time ?? .max) < ($1.exit?.time ?? .max) }
+    }
 }
 
 struct AccountOverlay: Equatable {
+    var hidden = false
     var holdings: [Holding] = []
     var orders: [BrokerOrder] = []
     var fills: [BrokerFill] = []
     var focus: BrokerFill?
     var editable: ChartExitPosition?
-    var practiceTrades: [PracticeTrade] = []
+    var accountTrades: [AccountTrade] = []
 }
 
 @MainActor @Observable
@@ -126,6 +201,7 @@ final class PortfolioStore {
     private(set) var requestID = 0
     private(set) var focus: BrokerFill?
     private var fillsByListing: [String: [BrokerFill]] = [:]
+    private var matchedByListing: [String: [AccountTrade]] = [:]
     private var broker: Broker?
 
     func connect(_ session: Broker?) {
@@ -146,6 +222,7 @@ final class PortfolioStore {
         focus = nil
         snapshot = nil
         fillsByListing = [:]
+        matchedByListing = [:]
         error = nil
     }
 
@@ -171,6 +248,7 @@ final class PortfolioStore {
         slot = index
         snapshot = nil
         fillsByListing = [:]
+        matchedByListing = [:]
         focus = nil
         request("select")
     }
@@ -195,8 +273,13 @@ final class PortfolioStore {
                 for i in data.working?.indices ?? 0..<0 { data.working?[i].paper = true }
                 for key in data.trades.keys { data.trades[key]?.paper = true }
             }
-            if snapshot?.trades != data.trades {
+            let fillsChanged = snapshot?.trades != data.trades
+            if fillsChanged {
                 fillsByListing = Dictionary(grouping: data.fills) { $0.contract.instrument?.id ?? "" }
+            }
+            if fillsChanged || snapshot?.readyToMatch != data.readyToMatch ||
+                snapshot?.holdings.mapValues(\.quantity) != data.holdings.mapValues(\.quantity) {
+                matchedByListing = fillsByListing.mapValues(data.matchedTrades)
             }
             snapshot = data
         }
@@ -205,11 +288,24 @@ final class PortfolioStore {
     func overlay(for instrument: Instrument) -> AccountOverlay {
         guard let data = snapshot else { return AccountOverlay() }
         let month = instrument.isFuture ? MESRoll(at: Int(Date.now.timeIntervalSince1970)).expiry : nil
+        var matches = showTrades ? matchedByListing[instrument.id] ?? [] : []
+        // Keep the execution matching cached while streaming fresh open P&L.
+        for i in matches.indices.reversed() {
+            guard matches[i].exit == nil else { break }
+            let contract = matches[i].entry.contract
+            if showPositions, contract.matches(instrument, expiry: month),
+               let holding = data.holdings[String(contract.contractID)] {
+                matches[i].pnl = holding.displayedUnrealized
+            } else {
+                matches.remove(at: i)
+            }
+        }
         return AccountOverlay(
             holdings: showPositions ? data.positions.filter { $0.contract.matches(instrument, expiry: month) } : [],
             orders: showOrders ? (data.working ?? []).filter { $0.contract.matches(instrument, expiry: month) } : [],
             fills: showTrades ? fillsByListing[instrument.id] ?? [] : [],
-            focus: showTrades && focus?.contract.instrument?.id == instrument.id ? focus : nil)
+            focus: showTrades && focus?.contract.instrument?.id == instrument.id ? focus : nil,
+            accountTrades: matches)
     }
 
     func reveal(_ fill: BrokerFill?) {

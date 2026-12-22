@@ -18,6 +18,15 @@ resources="$app/Contents/Resources"
 mkdir -p "$bin" "$resources" "$work/Iris.iconset"
 cp Packaging/Info.plist "$app/Contents/"
 cp LICENSE.txt "$resources/"
+if [[ -n ${IRIS_UPDATE_FEED:-} || -n ${IRIS_UPDATE_PUBLIC_KEY:-} ]]; then
+    case "${IRIS_UPDATE_FEED:?Set a signed appcast URL}" in
+        https://*|http://127.0.0.1:*/appcast.xml) ;;
+        *) echo "Use HTTPS or a local test feed on 127.0.0.1." >&2; exit 1 ;;
+    esac
+    [[ $(printf %s "${IRIS_UPDATE_PUBLIC_KEY:?Set the Sparkle public key}" | base64 -D | wc -c) -eq 32 ]]
+    plutil -insert SUFeedURL -string "$IRIS_UPDATE_FEED" "$app/Contents/Info.plist"
+    plutil -insert SUPublicEDKey -string "$IRIS_UPDATE_PUBLIC_KEY" "$app/Contents/Info.plist"
+fi
 if [[ ${1:-} == --development ]]; then
     plutil -replace CFBundleIdentifier -string eu.itinn.Iris "$app/Contents/Info.plist"
 fi
@@ -28,7 +37,7 @@ for arch in "${archs[@]}"; do
     if [[ ${#archs[@]} -gt 1 ]]; then
         args+=(--arch "$arch" --scratch-path ".build/package-$arch")
     fi
-    swift build "${args[@]}"
+    swift build "${args[@]}" -Xlinker -rpath -Xlinker @executable_path/../Frameworks
     cp "$(swift build "${args[@]}" --show-bin-path)/Iris" "$thin/Iris"
     (
         cd Bridge
@@ -43,6 +52,11 @@ for arch in "${archs[@]}"; do
         cp "$thin/notices" "$resources/ThirdPartyNotices.txt"
     fi
 done
+sparkle=.build/artifacts/sparkle/Sparkle
+if [[ ${#archs[@]} -gt 1 ]]; then sparkle=.build/package-arm64/artifacts/sparkle/Sparkle; fi
+ditto "$sparkle/Sparkle.xcframework/macos-arm64_x86_64/Sparkle.framework" "$app/Contents/Frameworks/Sparkle.framework"
+printf '\nSparkle\n\n' >> "$resources/ThirdPartyNotices.txt"
+cat "$sparkle/LICENSE" >> "$resources/ThirdPartyNotices.txt"
 for name in "${programs[@]}"; do
     if [[ ${#archs[@]} -gt 1 ]]; then
         lipo -create "$work"/*/"$name" -output "$bin/$name"
@@ -62,9 +76,7 @@ if [[ ${#archs[@]} -gt 1 ]]; then
 fi
 swift Packaging/Icon.swift "$work/Iris.iconset"
 iconutil -c icns "$work/Iris.iconset" -o "$resources/Iris.icns"
-codesign --force --sign - "$bin/iris-ib"
-codesign --force --sign - "$bin/iris-ib-paper"
-codesign --force --sign - "$app"
+bash Packaging/Sign.sh "$app" --sign -
 codesign --verify --deep --strict --all-architectures "$app"
 mv "$app" "$output/"
 echo "$output/Iris.app"

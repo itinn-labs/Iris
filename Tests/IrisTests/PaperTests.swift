@@ -147,9 +147,14 @@ private let sample = Holding(contract: contract, quantity: 3, average: 100, pric
     let view = PortfolioPanel(model: model, portfolio: portfolio, maxHeight: 230, accent: .indigo, connect: {})
     try render(view, "paper-connect", panel: true)
     let receive = connectFixture(paper)
-    #expect(model.accountOverlay(for: equity).holdings.count == 2)
+    let selected = model.accountOverlay(for: equity)
+    #expect(selected.holdings.count == 1 && selected.holdings.first?.paper == true)
     portfolio.showPositions = false
+    #expect(model.accountOverlay(for: equity).holdings.isEmpty)
+    model.portfolioMode = .readOnly
     #expect(model.accountOverlay(for: equity).holdings == [sample])
+    #expect(model.accountOverlay(for: equity).orders.isEmpty)
+    model.portfolioMode = .brokerPaper
     portfolio.showPositions = true
     receive(BrokerEvent(kind: "armed"))
     for tab in [PortfolioStore.Tab.positions, .orders] {
@@ -285,7 +290,7 @@ private func exitOrder(_ type: String, _ price: Double, id: Int, filled: Double 
     }
     try await Task.sleep(for: .milliseconds(300))
     try render(chart, "paper-chart-add")
-    #expect(chart.account.holdings.count == 2 && chart.exitHandles.count == 2)
+    #expect(chart.account.holdings.count == 1 && chart.account.holdings.first?.paper == true && chart.exitHandles.count == 2)
     try drag(.target, to: 106)
     try await Task.sleep(for: .milliseconds(400))
     let add = try #require(sent.last)

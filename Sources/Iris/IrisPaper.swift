@@ -20,14 +20,22 @@ final class IrisPaper {
     private(set) var runs: [UUID: ForwardTest] = [:]
     private var marks: [String: PracticeQuote] = [:]
     private(set) var failure: String?
-    var visible = false
-    var showChart = true
+    var visible = false {
+        didSet { if !visible { quickUnlocked = false } }
+    }
+    var quickUnlocked = false
+    private let defaults: UserDefaults?
+    var showChart: Bool {
+        didSet { defaults?.set(showChart, forKey: "irisPaperOnChart") }
+    }
     @ObservationIgnored var subscriptionsChanged: (() -> Void)?
 
     var accounts: [PracticeAccount] { journal.accounts }
     var selected: PracticeAccount? { accounts.first { $0.id == journal.selection } ?? accounts.first }
 
-    init(url: URL?) {
+    init(url: URL?, defaults: UserDefaults? = nil) {
+        self.defaults = defaults
+        showChart = defaults?.object(forKey: "irisPaperOnChart") as? Bool ?? true
         self.url = url
         guard let url, FileManager.default.fileExists(atPath: url.path) else { return }
         do {
@@ -51,6 +59,7 @@ final class IrisPaper {
                                                         attributes: [.posixPermissions: 0o700])
                 try JSONEncoder().encode(updated).write(to: url, options: .atomic)
             }
+            if journal.selection != updated.selection { quickUnlocked = false }
             journal = updated
             return true
         } catch {

@@ -94,7 +94,7 @@ struct Dashboard: View {
                     .id(model.current.id)
             } else {
                 let layout = model.current.layout
-                if model.settings.oneClickPaper, model.practice.visible, let account = model.practice.selected {
+                if model.practice.visible, let account = model.practice.selected {
                     QuickPaperTrade(model: model, account: account, instrument: instrument)
                         .id(account.id.uuidString + instrument.id)
                     Divider()
@@ -173,8 +173,11 @@ struct Dashboard: View {
                   indicators: store.presets.current, simulation: store.simulation, inspected: $inspected,
                   requestOlder: { [weak store] in store?.loadOlder(minimumBars: $0) },
                   wavePending: store.wavePending || store.showingCache, waveClose: store.waveClose,
+                  activate: { [weak model, compact] in
+                      model?.settings.usage.record(compact ? .quick : .studio)
+                  },
                   drawings: model.drawingLayer(instrument, editable: !compact),
-                  account: compact ? AccountOverlay() : model.accountOverlay(for: instrument),
+                  account: compact ? AccountOverlay(hidden: model.tradesHidden) : model.accountOverlay(for: instrument),
                   practice: compact ? nil : model.practice,
                   paperChart: compact ? nil : PaperChart(session: model.paper, store: store, windowID: windowPane?.id))
                 .priceCountdown(store: store, enabled: model.settings.countdown.onAxis)
@@ -417,6 +420,7 @@ struct Dashboard: View {
                     .monospacedDigit().help(timestamp(date))
                 }
                 Spacer(minLength: 0)
+                VersionButton()
                 if !compact {
                     if overview {
                         OverviewRefresh(model: model, now: context.date, openSettings: openSettings)
@@ -452,6 +456,7 @@ struct Dashboard: View {
                         Divider()
                         Button("Welcome to Iris…") { (NSApp.delegate as? AppDelegate)?.showWelcome() }
                         Button("About Iris") { (NSApp.delegate as? AppDelegate)?.about() }
+                        Button("Check for Updates…") { (NSApp.delegate as? AppDelegate)?.checkForUpdates() }
                         Divider()
                         Button("Quit Iris") { NSApp.terminate(nil) }
                     } label: { Image(systemName: "ellipsis.circle").iconTarget() }

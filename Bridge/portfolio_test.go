@@ -49,7 +49,7 @@ func TestPortfolioSnapshots(t *testing.T) {
 	e := &ib.Execution{ExecID: "AAA.BBB.01.01", AcctNumber: name, Time: "20261221 09:30:01 America/New_York", Shares: ib.ONE, Price: 7000, Side: "BOT"}
 	f.ExecDetails(portfolioBase+19, c, e)
 	f.ExecDetails(portfolioBase+19, c, e)
-	f.CommissionAndFeesReport(ib.CommissionAndFeesReport{ExecID: "AAA.BBB.01.02", CommissionAndFees: 1, Currency: "USD"})
+	f.CommissionAndFeesReport(ib.CommissionAndFeesReport{ExecID: "AAA.BBB.01.02", CommissionAndFees: 1, Currency: "USD", RealizedPNL: -12.5})
 	e.ExecID, e.Price = "AAA.BBB.01.02", 7001
 	f.ExecDetails(portfolioBase+19, c, e)
 	e.ExecID, e.Price = "AAA.BBB.02.01", 7002
@@ -57,6 +57,13 @@ func TestPortfolioSnapshots(t *testing.T) {
 	e.ExecID, e.AcctNumber = "AAA.BBB.03.01", "OTHER"
 	f.ExecDetails(portfolioBase+19, c, e)
 	tr := v.Trades["AAA.BBB.01"]
+	if tr.Realized == nil || *tr.Realized != -12.5 {
+		t.Fatal("Missing reported P&L on corrected fill")
+	}
+	f.CommissionAndFeesReport(ib.CommissionAndFeesReport{ExecID: "AAA.BBB.02.01", RealizedPNL: ib.UNSET_FLOAT})
+	if v.Trades["AAA.BBB.02"].Realized != nil {
+		t.Fatal("Unset broker P&L must remain unknown")
+	}
 	if len(v.Trades) != 2 || tr.Price != 7001 || tr.Time != time.Date(2026, 12, 21, 14, 30, 1, 0, time.UTC).Unix() || tr.Fee == nil || *tr.Fee != 1 {
 		t.Fatal(v.Trades)
 	}

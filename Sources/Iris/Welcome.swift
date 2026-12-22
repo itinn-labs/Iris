@@ -53,7 +53,11 @@ struct WelcomeView: View {
         VStack(spacing: 0) {
             banner
             switch page {
-            case .home: choices
+            case .home:
+                choices
+                UsageChoice(usage: model.settings.usage)
+                    .toggleStyle(.checkbox)
+                    .padding(.horizontal, 28).padding(.bottom, 14)
             case .market:
                 Form {
                     TokenSection(providers: model.providers) {
@@ -97,7 +101,7 @@ struct WelcomeView: View {
             }
             .padding(.horizontal, 26).frame(height: 52)
         }
-        .frame(width: 544, height: 522)
+        .frame(width: 544, height: 594)
         .background(Color(nsColor: .windowBackgroundColor))
         .tint(accent)
         .ignoresSafeArea()

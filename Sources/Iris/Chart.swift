@@ -235,7 +235,7 @@ final class CandlePlot: NSView {
     private var hasWave: Bool { !wavePoints.isEmpty }
     private(set) var selectedTrade: HullSimulation.Trade?
     private(set) var tradeMarks = [TradeMark]()
-    private(set) var practiceMarks = [PracticeMark]()
+    private(set) var accountTradeMarks = [AccountTradeMark]()
     private(set) var port = Viewport()
     private var tracking: NSTrackingArea?
     private static weak var cursorOwner: CandlePlot?
@@ -257,7 +257,7 @@ final class CandlePlot: NSView {
     private var right: CGFloat { bounds.width - (overview != nil ? 56 : compact ? 67 : 84) }
     private var latestX: CGFloat { right - (overview == nil ? min(54, max(14, right * 0.057)) : port.spacing / 2) }
     private var visibleTrade: HullSimulation.Trade? {
-        guard let trade = selectedTrade, x(trade.exit) >= 0, x(trade.position.entry) < right else { return nil }
+        guard !account.hidden, let trade = selectedTrade, x(trade.exit) >= 0, x(trade.position.entry) < right else { return nil }
         return trade
     }
     var tradeStripHeight: CGFloat {
@@ -769,7 +769,7 @@ final class CandlePlot: NSView {
     }
 
     private func trade(at point: CGPoint) -> HullSimulation.Trade? {
-        guard simulation != nil, point.x < right, point.y >= priceTop, point.y <= priceTop + priceHeight else { return nil }
+        guard !account.hidden, simulation != nil, point.x < right, point.y >= priceTop, point.y <= priceTop + priceHeight else { return nil }
         var best: HullSimulation.Trade?
         var distance: CGFloat = 10
         for mark in tradeMarks {
@@ -996,7 +996,7 @@ final class CandlePlot: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         tradeMarks.removeAll(keepingCapacity: true)
-        practiceMarks.removeAll(keepingCapacity: true)
+        accountTradeMarks.removeAll(keepingCapacity: true)
         exitHandles.removeAll()
         Ink.surface(dark).setFill()
         bounds.fill()
@@ -1084,13 +1084,13 @@ final class CandlePlot: NSView {
                                         sharedTimes: timeline?.times)
         cg.saveGState()
         cg.clip(to: area)
-        for trade in account.practiceTrades {
-            if let mark = PracticeMark(trade, scale: drawingScale, indices: indices) {
-                practiceMarks.append(mark)
-                mark.range.paint(cg, dark: dark)
+        for trade in account.accountTrades {
+            if let mark = AccountTradeMark(trade, scale: drawingScale, indices: indices) {
+                accountTradeMarks.append(mark)
+                mark.range.paint(cg, dark: dark, realized: trade.exit == nil ? nil : trade.pnl)
             }
         }
-        if let simulation {
+        if !account.hidden, let simulation {
             func shade(_ p: HullSimulation.Position, until end: Int, at price: Double) {
                 TradeRange(start: CGPoint(x: x(p.entry), y: y(p.price)), end: CGPoint(x: x(end), y: y(price)),
                            stopY: y(p.stop), targetY: p.hasTarget ? y(p.target) : nil, spacing: port.spacing)
@@ -1188,8 +1188,8 @@ final class CandlePlot: NSView {
                              strip: CGRect(x: 0, y: indicatorHeight, width: bounds.width, height: planHeight))
         }
         drawing.draw(cg, scale: drawingScale, compact: compact, dark: dark, overview: overview != nil)
-        exitHandles = account.draw(in: cg, scale: drawingScale, indices: indices, dark: dark, hovered: hoveredIndex,
-                                   zone: calendar.timeZone, trades: &practiceMarks, moving: exitDrag?.price == nil ? nil : exitDrag?.handle.exit)
+        exitHandles = account.draw(in: cg, scale: drawingScale, indices: indices, dark: dark, pointer: pointer,
+                                   zone: calendar.timeZone, trades: accountTradeMarks, moving: exitDrag?.price == nil ? nil : exitDrag?.handle.exit)
         if indicators.rsi { drawRSI(cg, indices: indices) }
         if hasWave { drawWave(cg, indices: indices, yPrice: y) }
         if let timeline, let slot = timeline.cursorColumn {
@@ -1238,10 +1238,10 @@ final class CandlePlot: NSView {
             text(value, center: CGPoint(x: axis, y: min(bottom - 11, max(11, point.y))),
                  fill: cross, width: bounds.width - right - 5)
         }
-        if let simulation { drawSimulation(simulation, cg, indices: indices, y: y) }
+        if !account.hidden, let simulation { drawSimulation(simulation, cg, indices: indices, y: y) }
         if indicatorHeight > 0 { drawLegend(cg, selected: hoveredIndex ?? data.count - 1) }
         if let pointer, exitDrag == nil, drawing.tool == nil {
-            for mark in practiceMarks.reversed() {
+            for mark in accountTradeMarks.reversed() {
                 if mark.inspect(pointer, area: area, dark: dark, zone: calendar.timeZone, cg: cg) { break }
             }
         }
@@ -1356,7 +1356,7 @@ private extension CandlePlot {
 
     func drawLegend(_ cg: CGContext, selected: Int) {
         func width(_ title: String) -> CGFloat { (title as NSString).size(withAttributes: [.font: captionFont]).width }
-        if let simulation {
+        if !account.hidden, let simulation {
             let marked = pointer.flatMap { point in tradeMarks.first { $0.badge.contains(point) }?.trade }
             let trade = marked ?? hoveredIndex.flatMap { hover in
                 simulation.trades.first { ($0.position.entry - 1 ... $0.exit).contains(hover) }
