@@ -331,11 +331,15 @@ final class MarketStore {
         return builder.closeTime(for: last.time, hours: hours, demo: source == .demo)
     }
 
+    func candleCloseTime(at time: Int) -> Int {
+        builder.closeTime(for: time, hours: chartHours, demo: source == .demo)
+    }
+
     func candleSecondsLeft(at now: Date) -> Int? {
         guard let time = chartBars.displayed.last?.time, time == series.candles.last?.time,
               source == .demo || hasFreshHistory(at: now)
         else { return nil }
-        let close = builder.closeTime(for: time, hours: chartHours, demo: source == .demo)
+        let close = candleCloseTime(at: time)
         let stamp = Int(now.timeIntervalSince1970)
         // Daily futures bars carry the following trading date during the evening.
         guard stamp < close, stamp >= (instrument.isFuture && !interval.isIntraday ? time - 7 * 3600 : time) else { return nil }
@@ -892,15 +896,16 @@ final class MarketStore {
         return tradeTimeAdvanced ? "Streaming" : "Unverified"
     }
 
-    func activity(at now: Date) -> (trade: String?, book: String?, bar: String?) {
+    func activity(at now: Date) -> (trade: String?, price: String?, book: String?, bar: String?) {
         func age(_ date: Date) -> String {
             let seconds = max(0, Int(now.timeIntervalSince(date)))
-            if seconds < 60 { return "\(seconds)s ago" }
+            // Whole minutes hide which side of the 90-second freshness cutoff an update falls on.
+            if seconds < 120 { return "\(seconds)s ago" }
             if seconds < 3600 { return "\(seconds / 60)m ago" }
             if seconds < 86400 { return "\(seconds / 3600)h ago" }
             return "\(seconds / 86400)d ago"
         }
-        return (tradeTime.map(age), bidAskChanged.map(age), historyReceived ? lastBarUpdate.map(age) : nil)
+        return (tradeTime.map(age), quoteReceived.map(age), bidAskChanged.map(age), historyReceived ? lastBarUpdate.map(age) : nil)
     }
 
     func freshnessNote(at now: Date) -> String? {
@@ -917,6 +922,13 @@ final class MarketStore {
             let times = activity(at: now)
             return "Bid or ask changed \(times.book ?? "recently"). Last trade \(times.trade ?? "unknown")."
         case "Stale":
+            // IBKR can advance the trade timestamp without sending a last price.
+            if let tradeTime, (-5...Self.freshness).contains(now.timeIntervalSince(tradeTime)) {
+                let times = activity(at: now)
+                if let trade = times.trade, let price = times.price {
+                    return "IBKR reported a trade \(trade). The last price update arrived \(price)."
+                }
+            }
             return "The broker is responding. This ticker’s last price is unconfirmed. Trading may be quiet or quote updates may have stopped."
         case "Streaming": return "Trades are updating. IBKR hasn’t confirmed the feed type."
         default: return nil

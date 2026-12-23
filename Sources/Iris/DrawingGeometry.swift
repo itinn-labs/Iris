@@ -11,7 +11,6 @@ struct DrawingScale {
     let range: Double
     let interval: Interval
     let instrument: Instrument
-    var sharedTimes: [Int]? = nil
 
     private func index(_ x: CGFloat) -> Int {
         bars.count - 1 + Int(((x - lastX) / spacing).rounded())
@@ -33,9 +32,8 @@ struct DrawingScale {
         if !interval.isIntraday {
             time = interval.calendarStart(stamp, zone: instrument.zone, cmeSession: instrument.isFuture)
         }
-        if sharedTimes != nil { time = OverviewTimeline.key(time, daily: !interval.isIntraday) }
-        let count = sharedTimes?.count ?? bars.count
-        func stampAt(_ i: Int) -> Int { sharedTimes?[i] ?? bars[i].time }
+        let count = bars.count
+        func stampAt(_ i: Int) -> Int { bars[i].time }
         var lo = 0, hi = count
         while lo < hi {
             let mid = (lo + hi) / 2

@@ -68,13 +68,35 @@ import Testing
     #expect(store.activity(at: later).bar == "0s ago")
     send("tradeTime", later.timeIntervalSince1970)
     #expect(store.quotes(at: later) == "Stale")
+    #expect(store.freshnessNote(at: later) == "IBKR reported a trade 0s ago. The last price update arrived 2m ago.")
+    #expect(store.practiceQuote(at: later) == nil)
     send("last", 101, at: later)
     #expect(store.status(at: later) == "Live")
+    #expect(store.freshnessNote(at: later) == nil)
     send("historyError")
     send("tradeTime", now.timeIntervalSince1970)
     #expect(store.status(at: later) == "Quiet · Stale chart")
     send("quoteError")
     #expect(store.quotes(at: later).contains("Unavailable"))
+}
+
+@Test @MainActor func stalePriceAndRecentTradeKeepDistinctAges() throws {
+    let suite = UUID().uuidString
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let store = MarketStore(defaults: defaults)
+    defer { store.stop() }
+    let now = Date(timeIntervalSince1970: 1_798_000_000)
+    store.beginConnection()
+    store.select(try #require(Instrument.find("JPM")), .fifteen)
+    store.receive(BrokerEvent(kind: "ready"), now: now.addingTimeInterval(-100))
+    let id = store.requestID
+    store.receive(BrokerEvent(id: id, kind: "type", value: 1), now: now.addingTimeInterval(-100))
+    store.receive(BrokerEvent(id: id, kind: "last", value: 100), now: now.addingTimeInterval(-93))
+    let trade = now.addingTimeInterval(-60)
+    store.receive(BrokerEvent(id: id, kind: "tradeTime", value: trade.timeIntervalSince1970), now: trade)
+    #expect(store.quotes(at: now) == "Stale")
+    #expect(store.freshnessNote(at: now) == "IBKR reported a trade 60s ago. The last price update arrived 93s ago.")
 }
 
 @Test @MainActor func oldTradeNeverUpgradesAnUnconfirmedFeed() throws {

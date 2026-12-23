@@ -92,6 +92,7 @@ struct Chart: NSViewRepresentable {
     var activate: (() -> Void)? = nil
     var overview: OverviewOptions? = nil
     var timeline: OverviewTimeline? = nil
+    var candleEnd: ((Int) -> Int)? = nil
     var drawings: DrawingLayer? = nil
     var account = AccountOverlay()
     var practice: IrisPaper?
@@ -151,6 +152,7 @@ struct Chart: NSViewRepresentable {
         view.configure(sessions.displayed, price: price, instrument: instrument, interval: interval,
                        compact: compact, dark: scheme == .dark, indicators: indicators, simulation: simulation,
                        timeZone: timeZone, sessions: sessions, overview: overview, wavePending: wavePending, waveClose: waveClose)
+        view.candleEnd = candleEnd
         view.link(timeline)
         let selection = $inspected
         view.activate = activate
@@ -250,9 +252,12 @@ final class CandlePlot: NSView {
     private let timeLabel = DateFormatter()
     private let dateLabel = DateFormatter()
     private let crossLabel = DateFormatter()
+    private let syncDateLabel = DateFormatter()
+    private let syncTimeLabel = DateFormatter()
     var inspect: ((Candle?) -> Void)?
     var activate: (() -> Void)?
     var requestOlder: ((Int) -> Void)?
+    var candleEnd: ((Int) -> Int)?
 
     private var right: CGFloat { bounds.width - (overview != nil ? 56 : compact ? 67 : 84) }
     private var latestX: CGFloat { right - (overview == nil ? min(54, max(14, right * 0.057)) : port.spacing / 2) }
@@ -321,72 +326,116 @@ final class CandlePlot: NSView {
         pane == .wave ? (y - waveTop) / waveHeight : (y - rsiTop) / rsiHeight
     }
 
-    private var columnCount: Int { timeline?.times.count ?? data.count }
-    private var offset: CGFloat { port.limited(width: latestX - port.spacing / 2, count: columnCount) }
-    private func column(_ i: Int) -> Int {
-        guard let timeline, data.indices.contains(i) else { return i }
-        return timeline.index(data[i].time) ?? i
+    private var offset: CGFloat { port.limited(width: latestX - port.spacing / 2, count: data.count) }
+    private func columnX(_ slot: CGFloat) -> CGFloat {
+        latestX + (slot - CGFloat(data.count - 1) + offset) * port.spacing
     }
-    private func columnX(_ slot: Int) -> CGFloat {
-        latestX + (CGFloat(slot - columnCount + 1) + offset) * port.spacing
-    }
-    func x(_ i: Int) -> CGFloat { columnX(column(i)) }
-    private func gap(before i: Int) -> Bool {
-        timeline != nil && i > 0 && column(i) > column(i - 1) + 1
-            && (!interval.isIntraday || data[i].time - data[i - 1].time > interval.seconds)
-    }
-    private func columnAt(_ x: CGFloat) -> Int {
-        columnCount - 1 + Int(((x - latestX) / port.spacing - offset).rounded())
-    }
+    func x(_ i: Int) -> CGFloat { columnX(CGFloat(i)) }
+
     private func index(_ x: CGFloat) -> Int {
-        let target = columnAt(x)
-        guard timeline != nil else { return min(data.count - 1, max(0, target)) }
+        let target = data.count - 1 + Int(((x - latestX) / port.spacing - offset).rounded())
+        return min(data.count - 1, max(0, target))
+    }
+
+    private func lowerBound(_ time: Int, by key: (Candle) -> Int) -> Int {
         var lo = 0, hi = data.count
         while lo < hi {
             let mid = (lo + hi) / 2
-            if column(mid) < target { lo = mid + 1 } else { hi = mid }
+            if key(data[mid]) < time { lo = mid + 1 } else { hi = mid }
         }
-        return min(data.count - 1, lo)
+        return lo
     }
+
+    private func timeKey(_ bar: Candle) -> Int { OverviewTimeline.key(bar.time, daily: !interval.isIntraday) }
 
     var rightEdgeTime: Int? {
         guard !data.isEmpty else { return nil }
-        return data[index(latestX)].time
+        return timeKey(data[index(latestX)])
+    }
+
+    var prefetchTime: Int? {
+        guard !data.isEmpty, right > 0 else { return nil }
+        let margin = max(12 * port.spacing, latestX / 4)
+        return data[index(-margin)].time
     }
 
     func link(_ next: OverviewTimeline?) {
         guard timeline != nil || next != nil else { return }
         if timeline !== next {
-            if next == nil, !data.isEmpty, port.offset > 0 {
-                port.offset = CGFloat(data.count - 1 - index(latestX))
-            }
             timeline?.hover(nil, from: self)
             timeline = next
             pointer = nil
-            needsDisplay = true
+            cursorChanged()
         }
         next?.refresh()
-        if let next { follow(next.view) }
+        if let next { follow(next.view, anchor: next.anchor) }
     }
 
-    func follow(_ view: Viewport) {
+    func follow(_ view: Viewport, anchor: Int?) {
         guard timeline != nil, let overview else { return }
         let pin = view.pinnedPrices != nil && port.pinnedPrices == nil && !data.isEmpty && right > 0
         let fit = pin ? fittedPrices(index(0)...index(right), levels: []) : nil
         port.follow(view, fit: fit)
+        if let anchor, !data.isEmpty {
+            let next = lowerBound(anchor, by: timeKey)
+            let i = next < data.count && timeKey(data[next]) == anchor ? next : max(0, next - 1)
+            port.offset = CGFloat(data.count - 1 - i) + view.offset - view.offset.rounded()
+        }
         if right > 0 { port.spacing = right / (view.tileBars ?? CGFloat(overview.bars)) }
         needsDisplay = true
     }
 
-    var hoveredIndex: Int? {
-        if let timeline {
-            guard let slot = timeline.cursorColumn, !data.isEmpty else { return nil }
-            let i = index(columnX(slot))
-            return timeline.index(data[i].time) == slot ? i : nil
-        }
+    private var localHoveredIndex: Int? {
         guard let pointer, !data.isEmpty else { return nil }
         let i = index(pointer.x)
         return abs(pointer.x - x(i)) <= port.spacing / 2 ? i : nil
+    }
+
+    // Match intraday instants to the containing candle. Calendar candles
+    // share trading dates, and a date on an intraday chart selects its first bar.
+    private var synchronizedCursor: (position: CGFloat, index: Int?)? {
+        guard let timeline, let stamp = timeline.cursor, !data.isEmpty else { return nil }
+        let key: (Candle) -> Int
+        let target: Int
+        if interval.isIntraday {
+            key = timeline.cursorIsDate ? { self.instrument.historyDay($0.time) } : { $0.time }
+            target = timeline.cursorIsDate ? stamp / 86400 : stamp
+        } else {
+            key = timeKey
+            let day = timeline.cursorIsDate ? stamp : instrument.historyDay(stamp) * 86400 + 43200
+            let period = interval.calendarStart(day, zone: TimeZone(secondsFromGMT: 0)!)
+            target = OverviewTimeline.key(period, daily: true)
+        }
+        let next = lowerBound(target, by: key)
+        if next < data.count, key(data[next]) == target { return (x(next), next) }
+        if interval.isIntraday, !timeline.cursorIsDate, next > 0 {
+            let bar = data[next - 1]
+            let end = bar.coveredUntil ?? candleEnd?(bar.time) ?? bar.time + interval.seconds
+            if stamp < end { return (x(next - 1), next - 1) }
+        }
+        // A missing timestamp falls between real candles, with no price attached.
+        if next == 0 { return (x(0) - port.spacing, nil) }
+        if next == data.count { return (x(data.count - 1) + port.spacing, nil) }
+        let previous = key(data[next - 1])
+        let fraction = CGFloat(target - previous) / CGFloat(key(data[next]) - previous)
+        return (x(next - 1) + fraction * port.spacing, nil)
+    }
+
+    var hoveredIndex: Int? {
+        if timeline != nil { return synchronizedCursor?.index }
+        return localHoveredIndex
+    }
+
+    func cursorChanged() {
+        needsDisplay = true
+        // Linking and detaching also happen during SwiftUI view updates.
+        // Defer changes to the pane's inspection binding until that update ends.
+        if overview == nil {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                inspect?(hoveredIndex.map { data[$0] })
+            }
+        }
     }
 
     func configure(_ bars: [Candle], price: Double?, instrument: Instrument,
@@ -455,16 +504,24 @@ final class CandlePlot: NSView {
         let continuous = bars.last?.mesExpiry != nil
         if self.interval != interval || calendar.timeZone != zone || data.isEmpty || continuous != (data.last?.mesExpiry != nil) {
             calendar.timeZone = zone
-            for formatter in [timeLabel, dateLabel, crossLabel] {
+            for formatter in [timeLabel, dateLabel, crossLabel, syncDateLabel, syncTimeLabel] {
                 formatter.locale = Locale(identifier: "en_US_POSIX")
                 formatter.timeZone = zone
             }
             timeLabel.dateFormat = "HH:mm"
+            syncDateLabel.dateFormat = continuous || !interval.isIntraday ? "MMM d ’yy" : "MMM d"
+            syncTimeLabel.dateFormat = "HH:mm"
             dateLabel.dateFormat = interval == .month ? "MMM ’yy" : continuous || interval == .week ? "MMM d ’yy" : "MMM d"
             let dateFormat = interval == .month ? "MMMM yyyy" : continuous || !interval.isIntraday ? "EEE, MMM d yyyy" : "EEE, MMM d"
             crossLabel.dateFormat = !interval.isIntraday ? dateFormat : dateFormat + "   HH:mm z"
         }
+        let displayZone = timeZone ?? instrument.zone
+        if syncDateLabel.timeZone != displayZone {
+            syncDateLabel.timeZone = displayZone
+            syncTimeLabel.timeZone = displayZone
+        }
         if self.instrument != instrument || self.interval != interval || self.compact != compact || data.isEmpty || sessionChanged || tileZoomChanged {
+            timeline?.hover(nil, from: self)
             port = Viewport(paneHeights: port.paneHeights, spacing: Viewport.initialSpacing(interval, compact: compact))
             drawing.cancel()
             drawing.scale = nil
@@ -827,8 +884,7 @@ final class CandlePlot: NSView {
     private func hover(_ point: CGPoint?) {
         pointer = point.flatMap { $0.x >= 0 && $0.y >= legendHeight && $0.x <= right && $0.y < bottom && !data.isEmpty ? $0 : nil }
         if let timeline {
-            let slot = pointer.map { columnAt($0.x) } ?? -1
-            timeline.hover(timeline.times.indices.contains(slot) ? timeline.times[slot] : nil, from: self)
+            timeline.hover(localHoveredIndex.map { timeKey(data[$0]) }, from: self, isDate: !interval.isIntraday)
         }
         let detail = hasWave ? hoveredIndex.flatMap { wavePoints[$0]?.details } : nil
         if toolTip != detail { toolTip = detail }
@@ -859,8 +915,8 @@ final class CandlePlot: NSView {
         if factor < 1 { prefetchIfNeeded() }
     }
 
-    private func prefetchIfNeeded() {
-        guard timeline == nil, right > 0 else { return }
+    func prefetchIfNeeded() {
+        guard right > 0 else { return }
         let visible = latestX / port.spacing
         let remaining = CGFloat(data.count) - offset - visible
         if remaining <= max(12, visible / 4) { requestOlder?(Int(ceil(visible + offset)) + 1) }
@@ -950,16 +1006,14 @@ final class CandlePlot: NSView {
             Dictionary(uniqueKeysWithValues: (periods?.periods ?? []).map { ($0.first, $0.date) }) : [:]
         var result: [(CGFloat, String)] = []
         var previousWasDate = false
-        let visible = timeline == nil ? indices : max(0, columnAt(0))...max(0, min(columnCount - 1, columnAt(right)))
-        func stamp(_ i: Int) -> Int { timeline?.times[i] ?? data[i].time }
-        for i in visible {
+        for i in indices {
             let tradingDay = i > 0 ? tradingDays[i] : nil
-            let position = columnX(i) - (tradingDay == nil ? 0 : port.spacing / 2)
+            let position = x(i) - (tradingDay == nil ? 0 : port.spacing / 2)
             guard position > 25, position < right - 22 else { continue }
-            let date = Date(timeIntervalSince1970: Double(stamp(i)))
+            let date = Date(timeIntervalSince1970: Double(data[i].time))
             let minutes = calendar.component(.hour, from: date) * 60 + calendar.component(.minute, from: date)
             let newDay = tradingDay != nil || (tradingDays.isEmpty && i > 0 &&
-                !calendar.isDate(date, inSameDayAs: Date(timeIntervalSince1970: Double(stamp(i - 1)))))
+                !calendar.isDate(date, inSameDayAs: Date(timeIntervalSince1970: Double(data[i - 1].time))))
             guard newDay || minutes % minuteStep < interval.seconds / 60 else { continue }
             let useDate = !interval.isIntraday || newDay || minuteStep == 1440
             if let last = result.last, position - last.0 < minDistance {
@@ -1000,15 +1054,14 @@ final class CandlePlot: NSView {
         exitHandles.removeAll()
         Ink.surface(dark).setFill()
         bounds.fill()
-        guard right > 40, bottom > 60, !data.isEmpty, columnCount > 0, let cg = NSGraphicsContext.current?.cgContext else {
+        guard right > 40, bottom > 60, !data.isEmpty, let cg = NSGraphicsContext.current?.cgContext else {
             exitDrag = nil
             drawing.scale = nil
             return
         }
         if let overview { port.spacing = right / (port.tileBars ?? CGFloat(overview.bars)) }
         let first = index(0), last = index(right)
-        let end = timeline != nil && x(last) > right + port.spacing / 2 ? last - 1 : last
-        let indices = first...max(first, end)
+        let indices = first...last
         let levels = visibleLevels(indices)
         let plans = drawing.plans
         let focus = overview == nil ? drawing.focusedPlan(plans, from: data[indices.lowerBound].time,
@@ -1037,9 +1090,11 @@ final class CandlePlot: NSView {
         let current = price ?? data.last!.close
         let priceY = y(current)
         let showPrice = priceY >= priceTop && priceY <= priceBottom
-        let inspecting = timeline?.cursorColumn != nil
-        let inspectedY = inspecting ? hoveredIndex.map { min(priceBottom - 11, max(priceTop + 11, y(data[$0].close))) } : nil
-        let cursorY = timeline == nil ? pointer.map { min(bottom - 11, max(11, $0.y)) } : inspectedY
+        let localCursor = timeline == nil || (overview == nil && (timeline?.ownsCursor(self) == true || timeline?.cursor == nil))
+        let synced = localCursor ? nil : synchronizedCursor
+        let inspecting = synced.map { 0...right ~= $0.position || $0.index == nil } ?? false
+        let inspectedY = inspecting ? synced?.index.map { min(priceBottom - 11, max(priceTop + 11, y(data[$0].close))) } : nil
+        let cursorY = localCursor ? pointer.map { min(bottom - 11, max(11, $0.y)) } : inspectedY
         let timer = height >= 22 + Self.countdownHeight ? countdown : nil
         let extra = timer == nil ? 0 : Self.countdownHeight
         let badgeY = min(priceBottom - 11 - extra, max(priceTop + 11, priceY))
@@ -1079,9 +1134,8 @@ final class CandlePlot: NSView {
         line(CGPoint(x: right, y: legendHeight), CGPoint(x: right, y: bottom), grid)
         line(CGPoint(x: 0, y: bottom), CGPoint(x: right, y: bottom), grid)
 
-        let drawingScale = DrawingScale(area: area, bars: data, lastX: columnX(columnCount - 1), spacing: port.spacing,
-                                        top: top, range: range, interval: interval, instrument: instrument,
-                                        sharedTimes: timeline?.times)
+        let drawingScale = DrawingScale(area: area, bars: data, lastX: x(data.count - 1), spacing: port.spacing,
+                                        top: top, range: range, interval: interval, instrument: instrument)
         cg.saveGState()
         cg.clip(to: area)
         for trade in account.accountTrades {
@@ -1146,9 +1200,9 @@ final class CandlePlot: NSView {
             cg.setLineDash(phase: 0, lengths: [])
             for i in indices {
                 let point = CGPoint(x: x(i), y: y(data[i].close))
-                if i == first || gap(before: i) { cg.move(to: point) }
+                if i == first { cg.move(to: point) }
                 else { cg.addLine(to: point) }
-                if (i == first || gap(before: i)) && (i == indices.upperBound || gap(before: i + 1)) {
+                if indices.count == 1 {
                     cg.setFillColor(Ink.color(dark ? 0x7ab5ff : 0x186cbe).cgColor)
                     cg.fillEllipse(in: CGRect(x: point.x - 1.5, y: point.y - 1.5, width: 3, height: 3))
                 }
@@ -1192,13 +1246,15 @@ final class CandlePlot: NSView {
                                    zone: calendar.timeZone, trades: accountTradeMarks, moving: exitDrag?.price == nil ? nil : exitDrag?.handle.exit)
         if indicators.rsi { drawRSI(cg, indices: indices) }
         if hasWave { drawWave(cg, indices: indices, yPrice: y) }
-        if let timeline, let slot = timeline.cursorColumn {
-            let px = columnX(slot)
+        if let timeline, let time = timeline.cursor, let synced, inspecting {
+            let px = synced.position
             let cross = Ink.color(dark ? 0x505c72 : 0x38435a)
-            let date = Date(timeIntervalSince1970: Double(timeline.times[slot]))
-            let stamp = dateLabel.string(from: date) + (!interval.isIntraday ? "" : "  " + timeLabel.string(from: date))
-            line(CGPoint(x: px, y: priceTop), CGPoint(x: px, y: bottom), label, dashed: true)
-            if let i = hoveredIndex, let inspectedY {
+            let date = Date(timeIntervalSince1970: Double(time))
+            let stamp = syncDateLabel.string(from: date) + (timeline.cursorIsDate ? "" : "  " + syncTimeLabel.string(from: date))
+            if 0...right ~= px {
+                line(CGPoint(x: px, y: priceTop), CGPoint(x: px, y: bottom), label, dashed: true)
+            }
+            if let i = synced.index, let inspectedY {
                 let py = y(data[i].close)
                 if priceTop...priceBottom ~= py {
                     line(CGPoint(x: 0, y: py), CGPoint(x: right, y: py), label, dashed: true)
@@ -1208,9 +1264,9 @@ final class CandlePlot: NSView {
                 text(priceText(data[i].close), center: CGPoint(x: axis, y: inspectedY),
                      fill: cross, width: bounds.width - right - 5)
             }
-            text(stamp + (hoveredIndex == nil ? " · No bar" : ""),
-                 center: CGPoint(x: px, y: (bottom + chartBottom) / 2), fill: cross)
-        } else if let point = pointer {
+            text(stamp + (synced.index == nil ? " · No bar" : ""),
+                 center: CGPoint(x: min(right, max(0, px)), y: (bottom + chartBottom) / 2), fill: cross)
+        } else if localCursor, let point = pointer {
             let px = hoveredIndex.map(x) ?? point.x
             let cross = Ink.color(dark ? 0x505c72 : 0x38435a)
             let stroke = dark ? label : cross.withAlphaComponent(0.68)
@@ -1427,7 +1483,7 @@ private extension CandlePlot {
             for j in start...end {
                 guard let price = line.values[j] else { drawing = false; continue }
                 let p = CGPoint(x: x(j), y: y(price))
-                if !drawing || line.breaks.contains(j) || gap(before: j) {
+                if !drawing || line.breaks.contains(j) {
                     cg.move(to: p)
                     if j == data.count - 1 || line.breaks.contains(j + 1) {
                         cg.fillEllipse(in: CGRect(x: p.x - 1.5, y: p.y - 1.5, width: 3, height: 3))

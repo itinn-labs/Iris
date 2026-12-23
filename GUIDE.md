@@ -151,6 +151,8 @@ Iris follows [CME’s customary quarterly roll calendar](https://www.cmegroup.co
 
 Start with **Main**, which keeps your existing chart. Use the ellipsis beside **+** to rename it **Indices**. Choose **Side by side**, **Stacked**, or **Four charts** under **Layout**. New charts start on the selected ticker at different intervals. Click a chart to select it, then use the toolbar or the chart's ticker and interval controls. The purple border marks the chart that drives the toolbar, quick chart and menu-bar price. Switching to a smaller layout keeps the other charts for later.
 
+Click **Sync** next to Layout to share the crosshair across visible charts. Hovering over an intraday candle selects the candle containing that timestamp on other timeframes. Calendar candles match by trading date. Each pane keeps its own zoom, pan, indicators and candle spacing. The switch is saved per workspace and starts off.
+
 Click **+** or press ⌘T. Choose **Analysis** to start with a copy of the selected chart, or **Overview** for a [grid of tickers](#overview). Each workspace saves its charts and selection as you go. Use the ellipsis to rename or delete the current workspace. Iris always keeps at least one.
 
 To copy a whole workspace, right-click its tab and choose **Duplicate Tab**. The copy opens next to it with the same layout, selected chart, ticker groups, timeframes, sessions, indicator and strategy settings, and extra windows. You can edit the copy independently. Named presets remain shared. Drag a tab onto another to place it at that position. Reordering keeps the selected chart active and saves the new order for the next launch. The ellipsis also offers duplicate and move commands for the active tab.
@@ -198,8 +200,8 @@ Choose **+ → Overview**, enter a name, check tickers or click **Select all fav
 - Click a symbol to replace it, drag the tile’s header onto another tile to reorder, or open its **…** menu to remove it. Keep one tile or delete the workspace. Click the header to select the menu-bar ticker. The header countdown appears when enabled and space allows.
 - Click the plot to enlarge it. Click again or press Escape to return. Double-click the plot for an independent chart window. Scroll over a header or hold Option while scrolling to move through a tall grid.
 - Drag a plot to pan in time, scroll or pinch to zoom, or drag either axis. Zoom the price axis first to pan vertically. A colored badge shows the latest chart price. A triangle points to it when it falls outside the visible range. The crosshair shows the time and value under the pointer.
-- Click **Sync** beside the pencil to link zoom, pan and crosshairs for this Overview. Iris remembers the switch per workspace. It starts off. When enabled, the selected tile sets the initial view. Each ticker keeps its own price scale and follows vertical changes proportionally.
-- Hover over a synced chart to see each ticker’s close at the same candle start. **No bar** means that ticker has no candle starting then. Daily and weekly bars align by trading date. The crosshair price takes priority if it overlaps the latest price badge.
+- Click **Sync** beside the pencil to link zoom, pan and crosshairs for this Overview. Iris remembers the switch per workspace. It starts off. When enabled, the selected tile sets the initial view. Each ticker keeps its own price scale and follows vertical changes proportionally. Zoom shares the number of visible candles and horizontal pan follows the right-edge time. Candles stay evenly spaced within each tile, and continuous indicators connect across trading breaks.
+- Hover over a synced chart to inspect the same timestamp on each ticker. The crosshair follows the corresponding candle even when its horizontal position differs. **No bar** means there is no candle covering that timestamp in the loaded data. Daily, weekly and monthly bars align by trading date. The crosshair price takes priority if it overlaps the latest price badge.
 - Choose **… → Reset Chart** to reset one independent tile or **… → Reset All Charts** when synced. Toolbar zoom and reset always return the grid to the latest candles.
 - Pause over a toolbar icon to see its action. The pencil shows or hides saved drawings on matching tiles. Open a chart window to edit them.
 - The default is 15m extended hours with a 20-period EMA. The toolbar sets the timeframe, session, line or candle view, zoom and indicators for the grid. **Indicators** offers EMA/SMA, Hull, VWAP and volume. Changes to interval, hours and indicators in the quick chart also apply to the grid. Strategies stay in detailed charts.
@@ -475,7 +477,7 @@ For example, a stock may last have traded ten minutes ago while its bid is still
 | Status | Meaning |
 |---|---|
 | Quiet | The last trade is over 90 seconds old. The confirmed live quote stream for this ticker showed a change in bid or ask price or size within 90 seconds. The initial snapshot does not count. |
-| Stale | The last price is unconfirmed. When both trades and quotes go silent, a quiet or closed market and an interrupted subscription can look the same. |
+| Stale | The last price is unconfirmed. If IBKR sends a recent trade time but the price update is over 90 seconds old, hover to see both ages. When both trades and quotes go silent, a quiet or closed market and an interrupted subscription can look the same. |
 | No response | Iris has received no broker messages for more than 90 seconds, including replies to a [read-only time request](https://www.interactivebrokers.com/docs/tws-api/sync-doc/current-time) every 30 seconds. |
 | Disconnected | The connection closed or the broker reported a connection loss. |
 

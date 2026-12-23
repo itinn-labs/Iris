@@ -194,6 +194,7 @@ private struct OverviewTile<Reorder: Gesture>: View {
                           model?.settings.usage.record(.studio)
                           if let pane, let index = model?.current.panes.firstIndex(where: { $0 === pane }) { model?.focus(index) }
                       }, overview: options, timeline: options.sync == true ? workspace.timeline : nil,
+                      candleEnd: { [weak store] in store?.candleCloseTime(at: $0) ?? $0 },
                       drawings: options.showDrawings == true ? model.drawingLayer(symbol, editable: false) : nil)
                     .priceCountdown(store: store, enabled: model.settings.countdown.onAxis)
                 if store.chartBars.displayed.isEmpty {

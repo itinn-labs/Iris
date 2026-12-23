@@ -61,6 +61,24 @@ struct WorkspaceBar: View {
         .id(workspace.id)
     }
 
+    private func syncButton(overview: Bool) -> some View {
+        let synced = model.current.syncEnabled
+        let action = overview ? "zoom, pan and crosshair" : "crosshair"
+        return Button { model.setCrosshairSync(!synced) } label: {
+            Label("Sync", systemImage: "arrow.triangle.2.circlepath")
+                .fontWeight(.medium)
+                .foregroundStyle(synced ? accent : Color.secondary)
+                .padding(.horizontal, 8).frame(height: 26)
+                .background(accent.opacity(synced ? 0.14 : 0), in: RoundedRectangle(cornerRadius: 6))
+                .contentShape(Rectangle())
+        }
+        .fixedSize()
+        .accessibilityLabel(overview ? "Sync Overview charts" : "Sync workspace crosshairs")
+        .accessibilityAddTraits(synced ? .isSelected : [])
+        .iconHelp(synced ? "Stop syncing \(action) in this workspace" :
+                    "Sync \(action) across this workspace by candle time")
+    }
+
     var body: some View {
         HStack(spacing: 10) {
             ScrollViewReader { reader in
@@ -138,20 +156,7 @@ struct WorkspaceBar: View {
                     }.keyboardShortcut(.cancelAction)
                 }
                 Text(model.current.panes.count == 1 ? "1 chart" : "\(model.current.panes.count) charts").foregroundStyle(.secondary)
-                let synced = overview.sync == true
-                Button { model.updateOverview(sync: !synced) } label: {
-                    Label("Sync", systemImage: "arrow.triangle.2.circlepath")
-                        .fontWeight(.medium)
-                        .foregroundStyle(synced ? accent : Color.secondary)
-                        .padding(.horizontal, 8).frame(height: 26)
-                        .background(accent.opacity(synced ? 0.14 : 0), in: RoundedRectangle(cornerRadius: 6))
-                        .contentShape(Rectangle())
-                }
-                .fixedSize()
-                .accessibilityLabel("Sync Overview charts")
-                .accessibilityAddTraits(synced ? .isSelected : [])
-                .iconHelp(synced ? "Stop syncing zoom, pan and crosshair in this workspace" :
-                            "Sync zoom, pan and crosshair across this workspace by candle time")
+                syncButton(overview: true)
                 Button { model.updateOverview(showDrawings: overview.showDrawings != true) } label: {
                     Image(systemName: "pencil")
                         .foregroundStyle(overview.showDrawings == true ? accent : Color.secondary)
@@ -190,6 +195,7 @@ struct WorkspaceBar: View {
                         .accessibilityLabel(layout.rawValue).iconHelp(layout.rawValue + " layout")
                     }
                 }
+                if model.current.layout.count > 1 { syncButton(overview: false) }
             }
             Divider().frame(height: 17)
             Button { model.addWindow() } label: {
@@ -314,6 +320,8 @@ struct ChartTile: View {
                   requestOlder: { [weak store] in store?.loadOlder(minimumBars: $0) },
                   wavePending: store.wavePending || store.showingCache, waveClose: store.waveClose,
                   activate: { [weak model] in model?.focus(index) },
+                  timeline: model.current.syncEnabled ? model.current.timeline : nil,
+                  candleEnd: { [weak store] in store?.candleCloseTime(at: $0) ?? $0 },
                   drawings: model.drawingLayer(store.instrument), account: model.accountOverlay(for: store.instrument),
                   practice: model.practice, paperChart: PaperChart(session: model.paper, store: store))
                 .priceCountdown(store: store, enabled: model.settings.countdown.onAxis)

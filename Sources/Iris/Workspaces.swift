@@ -69,6 +69,7 @@ final class Workspace: Identifiable {
         let windows: [ChartSetup]
         var overview: OverviewOptions?
         var drawingID: UUID?
+        var crosshairSync: Bool?
     }
 
     private(set) var drawingID = UUID()
@@ -78,6 +79,8 @@ final class Workspace: Identifiable {
     var panes: [ChartPane]
     var windows: [ChartPane] = []
     var overview: OverviewOptions?
+    var crosshairSync: Bool?
+    var syncEnabled: Bool { overview.map { $0.sync == true } ?? (layout.count > 1 && crosshairSync == true) }
     var maximized = false
     @ObservationIgnored lazy var timeline = OverviewTimeline(self)
     var visible: ArraySlice<ChartPane> { panes.prefix(overview == nil ? layout.count : panes.count) }
@@ -89,7 +92,7 @@ final class Workspace: Identifiable {
 
     var configuration: Configuration {
         Configuration(name: name, layout: layout, focus: focus, charts: panes.map(\.setup), windows: windows.map(\.setup),
-                      overview: overview, drawingID: drawingID)
+                      overview: overview, drawingID: drawingID, crosshairSync: crosshairSync)
     }
 
     init(name: String, layout: ChartLayout = .single, focus: Int = 0, panes: [ChartPane]) {
@@ -107,6 +110,7 @@ final class Workspace: Identifiable {
         self.init(name: config.name, layout: config.layout, focus: config.focus, panes: config.charts.map(restore))
         if !copy, let id = config.drawingID { drawingID = id }
         overview = config.overview
+        crosshairSync = config.crosshairSync
         windows = config.windows.map(restore)
     }
 }
@@ -334,6 +338,7 @@ final class StudioModel {
         }
         current.layout = layout
         for pane in current.visible.dropFirst(before) { start(pane) }
+        if current.crosshairSync == true { current.timeline.setEnabled(current.syncEnabled) }
         save()
     }
 
@@ -421,6 +426,7 @@ final class StudioModel {
               let index = current.panes.firstIndex(where: { $0 === pane }) else { return }
         let selected = current.selected
         pane.store.stop()
+        pane.plot.link(nil)
         current.panes.remove(at: index)
         current.focus = current.panes.firstIndex { $0 === selected } ?? min(index, current.panes.count - 1)
         if selected === pane { current.maximized = false }
@@ -435,6 +441,16 @@ final class StudioModel {
         current.panes.insert(pane, at: index)
         current.focus = current.panes.firstIndex { $0 === selected }!
         save()
+    }
+
+    func setCrosshairSync(_ enabled: Bool) {
+        if current.overview != nil {
+            updateOverview(sync: enabled)
+        } else {
+            current.crosshairSync = enabled
+            current.timeline.setEnabled(current.syncEnabled)
+            save()
+        }
     }
 
     func updateOverview(line: Bool? = nil, bars: Int? = nil, showDrawings: Bool? = nil, sync: Bool? = nil) {
@@ -479,6 +495,7 @@ final class StudioModel {
 
     func select(_ workspace: Workspace) {
         guard current !== workspace else { return }
+        if current.syncEnabled { current.timeline.clear() }
         for pane in current.active { pane.store.stop() }
         current = workspace
         for pane in current.active { start(pane) }

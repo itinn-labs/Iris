@@ -97,7 +97,7 @@ private let stocks = "AAPL MSFT NVDA AMZN META GOOGL AMD TSLA NFLX JPM DIS AVGO 
     #expect(last.price == 123 && model.store.price == nil)
 }
 
-@Test @MainActor func overviewSyncUsesTimeAndPreservesGaps() throws {
+@Test @MainActor func overviewSyncUsesTimeWithEvenlySpacedCandles() throws {
     let suite = UUID().uuidString
     let defaults = try #require(UserDefaults(suiteName: suite))
     defer { defaults.removePersistentDomain(forName: suite) }
@@ -123,10 +123,13 @@ private let stocks = "AAPL MSFT NVDA AMZN META GOOGL AMD TSLA NFLX JPM DIS AVGO 
     configure(workspace.panes[1], (10..<119).filter { $0 != 100 }.map(bar))
     #expect(workspace.overview?.sync != true)
     model.updateOverview(sync: true)
-    #expect(workspace.timeline.times.count == 120)
-    #expect(a.x(101) == b.x(90))
+    let spacing = b.port.spacing
+    #expect(abs(b.x(90) - b.x(89) - spacing) < 0.001)
+    #expect(abs(a.x(101) - a.x(99) - 2 * a.port.spacing) < 0.001)
     a.pan(0, to: CGPoint(x: a.x(100), y: 50))
     #expect(a.hoveredIndex == 100 && b.hoveredIndex == nil)
+    a.pan(0, to: CGPoint(x: a.x(119), y: 50))
+    #expect(a.hoveredIndex == 119 && b.hoveredIndex == nil)
     b.pan(0, to: CGPoint(x: b.x(90), y: 50))
     #expect(a.hoveredIndex == 101 && b.hoveredIndex == 90)
     workspace.timeline.hover(nil, from: a)
@@ -135,13 +138,14 @@ private let stocks = "AAPL MSFT NVDA AMZN META GOOGL AMD TSLA NFLX JPM DIS AVGO 
     #expect(workspace.timeline.cursor == nil)
     b.zoom(1.5, at: b.x(90))
     b.pan(42)
-    #expect(a.port.offset > 0 && a.port.offset == b.port.offset && a.port.tileBars == b.port.tileBars)
-    #expect(a.x(101) == b.x(90))
+    #expect(a.port.offset > 0 && b.port.offset > 0 && a.port.tileBars == b.port.tileBars)
+    #expect(a.rightEdgeTime == b.rightEdgeTime)
+    #expect(abs(b.x(90) - b.x(89) - b.port.spacing) < 0.001)
     a.scroll(at: CGPoint(x: 330, y: 80), dx: 0, dy: 3, precise: false)
     #expect(b.port.priceSpan == a.port.priceSpan && b.port.priceSpan < 1)
     let old = a.x(101)
     configure(workspace.panes[0], (-8...120).map(bar))
-    workspace.timeline.refresh()
+    a.link(workspace.timeline)
     #expect(abs(a.x(109) - old) < 0.001 && abs(b.x(90) - old) < 0.001)
     let restored = StudioModel(defaults: defaults)
     defer { restored.stop() }
@@ -247,4 +251,156 @@ private let stocks = "AAPL MSFT NVDA AMZN META GOOGL AMD TSLA NFLX JPM DIS AVGO 
     try await Task.sleep(for: .milliseconds(180))
     try capture("overview-small.png")
     #expect(plots[0].bounds.width > 200 && plots[0].bounds.height > 70)
+}
+
+@Test @MainActor func analysisCrosshairSyncAcrossIntervalsAndLayouts() throws {
+    let suite = UUID().uuidString
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let model = StudioModel(defaults: defaults)
+    defer { model.stop() }
+    let workspace = model.current
+    model.setLayout(.grid)
+    let plots = workspace.panes.map(\.plot)
+    let start = 1_798_012_800 // UTC hour boundary.
+    let instrument = stocks[0]
+    func configure(_ i: Int, _ frame: Interval, _ times: [Int], listing: Instrument? = nil) {
+        let bars = times.map { Candle(time: $0, open: 100, high: 102, low: 98, close: 101, volume: 1) }
+        plots[i].frame = NSRect(x: 0, y: 0, width: 500, height: 240)
+        plots[i].configure(bars, price: nil, instrument: listing ?? instrument, interval: frame,
+                           compact: true, dark: false, indicators: Indicators())
+    }
+    configure(0, .fifteen, (0..<40).map { start + $0 * 900 })
+    configure(1, .hour, (0..<10).filter { $0 != 7 }.map { start + $0 * 3600 })
+    configure(2, .five, (0..<120).map { start + $0 * 300 })
+    configure(3, .hour, (0..<10).map { start + $0 * 3600 })
+    #expect(!workspace.syncEnabled)
+    model.setCrosshairSync(true)
+    #expect(workspace.syncEnabled)
+    plots[0].pan(0, to: CGPoint(x: plots[0].x(33), y: 100))
+    #expect(workspace.timeline.cursor == start + 33 * 900)
+    #expect(plots[1].hoveredIndex == 7) // Contains the source timestamp.
+    #expect(plots[2].hoveredIndex == 99)
+    #expect(plots[3].hoveredIndex == 8)
+    plots[0].pan(0, to: CGPoint(x: plots[0].x(29), y: 100))
+    #expect(plots[1].hoveredIndex == nil)
+    #expect(plots[3].hoveredIndex == 7)
+    let xetra = try #require(Instrument.find("IBIS:VOW3"))
+    configure(2, .day, [Interval.day.calendarStart(start, zone: instrument.zone)])
+    configure(3, .day, [Interval.day.calendarStart(start, zone: xetra.zone)], listing: xetra)
+    plots[0].pan(0, to: CGPoint(x: plots[0].x(33), y: 100))
+    #expect(plots[2].hoveredIndex == 0 && plots[3].hoveredIndex == 0)
+    plots[3].pan(0, to: CGPoint(x: plots[3].x(0), y: 100))
+    #expect(workspace.timeline.cursorIsDate && plots[0].hoveredIndex == 0 && plots[1].hoveredIndex == 0)
+    #expect(plots[2].hoveredIndex == 0)
+    let peer = plots[1].port
+    plots[0].zoom(1.5)
+    plots[0].pan(25)
+    #expect(plots[1].port.offset == peer.offset && plots[1].port.spacing == peer.spacing)
+    model.setLayout(.columns)
+    plots[0].pan(0, to: CGPoint(x: plots[0].x(36), y: 100))
+    #expect(plots[2].hoveredIndex == nil && plots[3].hoveredIndex == nil)
+    model.setLayout(.single)
+    #expect(!workspace.syncEnabled && workspace.timeline.cursor == nil)
+    model.setLayout(.rows)
+    #expect(workspace.syncEnabled)
+    let restored = StudioModel(defaults: defaults)
+    defer { restored.stop() }
+    #expect(restored.current.syncEnabled && restored.current.layout == .rows)
+    model.setCrosshairSync(false)
+    #expect(!workspace.syncEnabled && workspace.timeline.cursor == nil)
+}
+
+@Test(.enabled(if: ProcessInfo.processInfo.environment["IRIS_UI_DIR"] != nil))
+@MainActor func overviewSparseFourHourPreview() async throws {
+    _ = NSApplication.shared
+    let suite = UUID().uuidString
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let model = StudioModel(defaults: defaults)
+    defer { model.stop() }
+    let xetra = try #require(Instrument.find("IBIS:VOW3"))
+    let ndaq = try #require(Instrument.find("NDAQ"))
+    model.createOverview("Mixed sessions", instruments: [stocks[0], ndaq, xetra])
+    model.store.select(model.store.instrument, .fourHours)
+    model.store.presets.current.hull = true
+    let workspace = model.current
+    let start = 1_793_577_600 // Monday, 2 November 2026, UTC.
+    for (i, pane) in workspace.panes.enumerated() {
+        let store = pane.store
+        var bars = [Candle]()
+        for day in 0..<45 where day % 7 < 5 {
+            // Different session openings and a sparse extended-hours feed.
+            let minutes = i == 2 ? Array(stride(from: 450, through: 1320, by: 30)) :
+                i == 1 && day % 2 == 0 ? [720, 960, 1200] : [480, 720, 960, 1200]
+            for minute in minutes {
+                let t = start + day * 86400 + minute * 60
+                let p = 100 + Double(day) * 0.6 + sin(Double(minute) / 120) + Double(i) * 2
+                bars.append(Candle(time: t, open: p, high: p + 1.2, low: p - 0.8, close: p + 0.5, volume: 100))
+            }
+        }
+        store.beginConnection()
+        store.receive(BrokerEvent(kind: "ready"))
+        store.receive(BrokerEvent(id: store.requestID, kind: "history", bars: bars))
+    }
+    let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 1160, height: 735),
+                          styleMask: [.borderless], backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    defer { window.close() }
+    let view = NSHostingView(rootView: Dashboard(model: model, compact: false, openSettings: {}, openStudio: {}))
+    window.contentView = view
+    window.appearance = NSAppearance(named: .aqua)
+    window.orderBack(nil)
+    try await Task.sleep(for: .milliseconds(300))
+    model.setCrosshairSync(true)
+    try await Task.sleep(for: .milliseconds(150))
+    let source = workspace.panes[0]
+    let sparse = workspace.panes[1]
+    let bars = source.store.chartBars.displayed
+    let i = try #require(bars.lastIndex { bar in
+        !sparse.store.chartBars.displayed.contains { $0.time == bar.time }
+    })
+    let plot = source.plot
+    plot.pan(0, to: CGPoint(x: plot.x(i), y: 50))
+    #expect(plot.hoveredIndex == i)
+    #expect(sparse.plot.hoveredIndex == nil)
+    for pane in workspace.panes {
+        let plot = pane.plot
+        let last = pane.store.chartBars.displayed.count - 1
+        #expect(abs(plot.x(last) - plot.x(last - 1) - plot.port.spacing) < 0.001)
+        #expect(plot.priceLines.count == 2)
+    }
+    let output = URL(fileURLWithPath: try #require(ProcessInfo.processInfo.environment["IRIS_UI_DIR"]))
+    view.layoutSubtreeIfNeeded()
+    let bitmap = try #require(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+    view.cacheDisplay(in: view.bounds, to: bitmap)
+    try bitmap.representation(using: .png, properties: [:])?.write(to: output.appendingPathComponent("overview-sparse-4h.png"))
+
+    model.select(model.workspaces[0])
+    model.setLayout(.columns)
+    let analysis = model.current
+    for (i, pane) in analysis.visible.enumerated() {
+        let frame: Interval = i == 0 ? .fifteen : .hour
+        let store = pane.store
+        store.select(stocks[0], frame)
+        store.beginConnection()
+        store.receive(BrokerEvent(kind: "ready"))
+        let bars = (0..<(i == 0 ? 40 : 10)).map { j in
+            let price = 100 + sin(Double(j) / 4) + Double(j) / 10
+            return Candle(time: start + 12 * 3600 + j * frame.seconds, open: price, high: price + 1,
+                          low: price - 1, close: price + 0.3, volume: 100)
+        }
+        store.receive(BrokerEvent(id: store.requestID, kind: "history", bars: bars))
+    }
+    try await Task.sleep(for: .milliseconds(200))
+    model.setCrosshairSync(true)
+    try await Task.sleep(for: .milliseconds(150))
+    let left = analysis.panes[0].plot
+    let right = analysis.panes[1].plot
+    left.pan(0, to: CGPoint(x: left.x(33), y: 120))
+    #expect(left.hoveredIndex == 33 && right.hoveredIndex == 8)
+    view.layoutSubtreeIfNeeded()
+    let analysisBitmap = try #require(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+    view.cacheDisplay(in: view.bounds, to: analysisBitmap)
+    try analysisBitmap.representation(using: .png, properties: [:])?.write(to: output.appendingPathComponent("analysis-crosshair.png"))
 }
