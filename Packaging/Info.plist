@@ -8,8 +8,8 @@
     <key>CFBundleExecutable</key><string>Iris</string>
     <key>CFBundleIconFile</key><string>Iris.icns</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>0.1.1</string>
-    <key>CFBundleVersion</key><string>13</string>
+    <key>CFBundleShortVersionString</key><string>0.1.2</string>
+    <key>CFBundleVersion</key><string>15</string>
     <key>SUEnableAutomaticChecks</key><true/>
     <key>SUAutomaticallyUpdate</key><false/>
     <key>SUScheduledCheckInterval</key><integer>86400</integer>
