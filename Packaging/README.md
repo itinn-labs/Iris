@@ -12,6 +12,8 @@ Locally built copies are ad hoc signed. Distribution signing requires your own A
 
 ## Signed Sparkle updates
 
+When an update feed is configured, [BuildAutoupdate.sh](BuildAutoupdate.sh) rebuilds the universal Autoupdate helper from a temporary copy of the SwiftPM checkout before signing. It corrects [Sparkle 2.11.0’s inverted bookmark warning](https://github.com/sparkle-project/Sparkle/blob/2.11.0/Autoupdate/AppInstaller.m#L545-L547). The archive, path and signature checks are unchanged. Remove the workaround once the pinned framework includes the correction. The helper inside the currently installed app handles each update, so the first upgrade from an older app may still log the warning.
+
 SwiftPM pins Sparkle. The build bundles the framework, nested services and license. Use the same public key and feed URL across releases. Without both settings, an ordinary source build uses manual release-page checks. Never ship a local test key or use it for production.
 
 For a new product feed, use Sparkle’s `generate_keys --account eu.itinn.Iris.Charts` once and back up the signing key securely. Use the tools in `.build/artifacts/sparkle/Sparkle/bin` after resolving the package. Keep signing keys outside the repository. Set `IRIS_UPDATE_PUBLIC_KEY` to the public value and `IRIS_UPDATE_FEED` to an HTTPS URL ending in `/appcast.xml` before building. For isolated tests use a separate key, set `SPARKLE_KEY_FILE` for the feed tool and use `http://127.0.0.1:PORT/appcast.xml`. Serve only the staging files on loopback.

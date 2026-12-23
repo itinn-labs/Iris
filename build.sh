@@ -52,9 +52,14 @@ for arch in "${archs[@]}"; do
         cp "$thin/notices" "$resources/ThirdPartyNotices.txt"
     fi
 done
-sparkle=.build/artifacts/sparkle/Sparkle
-if [[ ${#archs[@]} -gt 1 ]]; then sparkle=.build/package-arm64/artifacts/sparkle/Sparkle; fi
-ditto "$sparkle/Sparkle.xcframework/macos-arm64_x86_64/Sparkle.framework" "$app/Contents/Frameworks/Sparkle.framework"
+packages=.build
+if [[ ${#archs[@]} -gt 1 ]]; then packages=.build/package-arm64; fi
+sparkle="$packages/artifacts/sparkle/Sparkle"
+framework="$app/Contents/Frameworks/Sparkle.framework"
+ditto "$sparkle/Sparkle.xcframework/macos-arm64_x86_64/Sparkle.framework" "$framework"
+if [[ -n ${IRIS_UPDATE_FEED:-} ]]; then
+    bash Packaging/BuildAutoupdate.sh "$packages/checkouts/Sparkle" "$work" "$framework"
+fi
 printf '\nSparkle\n\n' >> "$resources/ThirdPartyNotices.txt"
 cat "$sparkle/LICENSE" >> "$resources/ThirdPartyNotices.txt"
 for name in "${programs[@]}"; do
