@@ -80,21 +80,26 @@ actor MarketDataAPI {
 
     func checkBalance(for cost: Int, force: Bool = false) async throws {
         let known = await credits.balance(at: .now) != nil
-        if force || !known {
-            if let checking { try await checking.value }
-            else {
-                let task = Task {
-                    _ = try await request(URL(string: "https://api.marketdata.app/user/")!, cost: 0)
+        if let checking {
+            try await checking.value
+        } else if force || !known {
+            let task = Task {
+                do {
+                    let response = try await request(URL(string: "https://api.marketdata.app/user/")!, cost: 0)
+                    guard let reported = response.credits, reported.reset > .now else {
+                        throw HistoryError(message: "MarketData.app did not report a current credit balance.")
+                    }
+                } catch {
+                    // A failed recheck must not authorize requests against a previous balance.
+                    await credits.discardBalance()
+                    throw error
                 }
-                checking = task
-                defer { checking = nil }
-                try await task.value
             }
+            checking = task
+            defer { checking = nil }
+            try await task.value
         }
         try await credits.check(cost)
-        guard await credits.balance(at: .now) != nil else {
-            throw HistoryError(message: "MarketData.app did not report a credit balance.")
-        }
     }
 
     private func request(_ url: URL, cost: Int) async throws -> MarketResponse {
@@ -141,7 +146,12 @@ actor MarketDataAPI {
         try Task.checkCancellation()
         let task = Task {
             let response = try await request(url, cost: 1)
-            return try Self.decode(response.data, status: response.status, before: before)
+            let rows = try Self.decode(response.data, status: response.status, before: before)
+            // Validate before publishing to other panes waiting on this same request.
+            if before == nil, let latest = cache[url]?.bars.last, (rows.last?.time ?? 0) < latest.time {
+                throw HistoryError(message: "Older snapshot received. Kept the newer chart.")
+            }
+            return rows
         }
         pending[url] = task
         defer { pending[url] = nil }

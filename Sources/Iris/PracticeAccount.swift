@@ -27,6 +27,8 @@ struct PracticePosition: Codable, Equatable, Identifiable {
     var stop, target: Double?
     let test: UUID?
     let opened: Int
+    // Absent for brackets attached at entry and journals saved before edit times were tracked.
+    var exitsSetAt: Int?
 
     var title: String { expiry.map(MESRoll.symbol) ?? symbol }
     var multiplier: Double { expiry == nil ? 1 : 5 }

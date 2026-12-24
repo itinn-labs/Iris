@@ -18,7 +18,7 @@ final class IrisPaper {
     let url: URL?
     private var journal = Journal()
     private(set) var runs: [UUID: ForwardTest] = [:]
-    private var marks: [String: PracticeQuote] = [:]
+    private var marks: [PracticeSource: [String: PracticeQuote]] = [:]
     private(set) var failure: String?
     var visible = false {
         didSet { if !visible { quickUnlocked = false } }
@@ -148,6 +148,7 @@ final class IrisPaper {
         }
         account.positions[position.symbol]?.stop = stop
         account.positions[position.symbol]?.target = target
+        account.positions[position.symbol]?.exitsSetAt = stop == nil && target == nil ? nil : time
         guard save(account) else { throw CocoaError(.fileWriteUnknown) }
         remember(quote)
     }
@@ -199,17 +200,17 @@ final class IrisPaper {
 
     // Chart and background subscriptions for the same listing can arrive out of order.
     private func current(_ quote: PracticeQuote) -> Bool {
-        guard let last = marks[quote.instrument.id], last.source == quote.source, last.expiry == quote.expiry else { return true }
+        guard let last = marks[quote.source]?[quote.instrument.id], last.expiry == quote.expiry else { return true }
         return quote.time >= last.time
     }
 
     private func remember(_ quote: PracticeQuote) {
         let key = quote.instrument.id
-        if marks[key] != quote { marks[key] = quote }
+        if marks[quote.source]?[key] != quote { marks[quote.source, default: [:]][key] = quote }
     }
 
     func price(_ position: PracticePosition, source: PracticeSource, now: Int) -> PracticeQuote? {
-        guard let quote = marks[position.symbol], quote.source == source, quote.expiry == position.expiry,
+        guard let quote = marks[source]?[position.symbol], quote.expiry == position.expiry,
               quote.valid(at: now) else { return nil }
         return quote
     }
@@ -225,7 +226,7 @@ final class IrisPaper {
         let limit = account.limits?[key]
         guard run != nil || position != nil || limit != nil else { return }
         if let position {
-            guard position.expiry == quote.expiry, quote.time >= position.opened else { return }
+            guard position.expiry == quote.expiry, quote.time >= (position.exitsSetAt ?? position.opened) else { return }
         }
         remember(quote)
         let count = account.fills.count
@@ -233,6 +234,7 @@ final class IrisPaper {
             var decision = ForwardTest.Decision()
             if let position, let exit = position.trigger(at: quote.price) ?? run?.timedExit(position, at: quote.time) {
                 decision.exit = exit
+                run?.lastForcedExit = quote.time
                 if let bar = bars?.last { run?.lastBar = bar.time }
             } else if let limit, limit.rejection == nil, quote.time >= limit.placed, limit.expiry == quote.expiry,
                       limit.position == position?.id, limit.matches(quote.price) {
@@ -251,8 +253,11 @@ final class IrisPaper {
             }
             if let entry = decision.entry, let plan = run?.plan, account.positions[key] == nil {
                 let size = entry.side == .long ? plan.quantity : -plan.quantity
+                // Preserve sub-cent trade prices for P&L. Only the bracket needs whole ticks.
+                let ticks = 1 / quote.instrument.tick
+                func level(_ price: Double) -> Double { (price * ticks).rounded() / ticks }
                 try account.fill(quote, size: size, at: now, reason: "Signal", test: plan.id,
-                                 stop: entry.stop, target: entry.hasTarget ? entry.target : nil)
+                                 stop: level(entry.stop), target: entry.hasTarget ? level(entry.target) : nil)
                 run?.status = "\(entry.side.rawValue) · \(priceText(quote.price))"
             }
         } catch let error as PracticeAccount.Failure { run?.status = error.rawValue }

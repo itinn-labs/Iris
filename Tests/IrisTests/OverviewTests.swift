@@ -128,6 +128,12 @@ private let stocks = "AAPL MSFT NVDA AMZN META GOOGL AMD TSLA NFLX JPM DIS AVGO 
     #expect(abs(a.x(101) - a.x(99) - 2 * a.port.spacing) < 0.001)
     a.pan(0, to: CGPoint(x: a.x(100), y: 50))
     #expect(a.hoveredIndex == 100 && b.hoveredIndex == nil)
+    let firstLevel = try #require(workspace.timeline.level)
+    #expect(b.crosshairY(for: firstLevel, top: 250, range: 40) == 50)
+    a.pan(0, to: CGPoint(x: a.x(100), y: 110))
+    let moved = try #require(workspace.timeline.level)
+    #expect(workspace.timeline.cursor == bar(100).time && moved != firstLevel)
+    #expect(b.crosshairY(for: moved, top: 250, range: 40) == 110)
     a.pan(0, to: CGPoint(x: a.x(119), y: 50))
     #expect(a.hoveredIndex == 119 && b.hoveredIndex == nil)
     b.pan(0, to: CGPoint(x: b.x(90), y: 50))
@@ -135,7 +141,7 @@ private let stocks = "AAPL MSFT NVDA AMZN META GOOGL AMD TSLA NFLX JPM DIS AVGO 
     workspace.timeline.hover(nil, from: a)
     #expect(workspace.timeline.cursor == bar(101).time)
     workspace.timeline.hover(nil, from: b)
-    #expect(workspace.timeline.cursor == nil)
+    #expect(workspace.timeline.cursor == nil && workspace.timeline.level == nil)
     b.zoom(1.5, at: b.x(90))
     b.pan(42)
     #expect(a.port.offset > 0 && b.port.offset > 0 && a.port.tileBars == b.port.tileBars)
@@ -282,6 +288,16 @@ private let stocks = "AAPL MSFT NVDA AMZN META GOOGL AMD TSLA NFLX JPM DIS AVGO 
     #expect(plots[1].hoveredIndex == 7) // Contains the source timestamp.
     #expect(plots[2].hoveredIndex == 99)
     #expect(plots[3].hoveredIndex == 8)
+    let level = try #require(workspace.timeline.level)
+    let price = try #require(level.price)
+    let targetPlot = plots[1]
+    let y = try #require(targetPlot.crosshairY(for: level, top: price + 1, range: 4))
+    let quarter = OverviewTimeline.Level(pane: nil, fraction: 0.25, instrumentID: stocks[1].id, price: nil)
+    #expect(y == targetPlot.crosshairY(for: quarter, top: 200, range: 40))
+    let outside = try #require(targetPlot.crosshairY(for: level, top: price - 1, range: 4))
+    #expect(outside < y)
+    plots[0].pan(0, to: CGPoint(x: plots[0].x(33), y: 190))
+    #expect(workspace.timeline.level?.pane == .rsi)
     plots[0].pan(0, to: CGPoint(x: plots[0].x(29), y: 100))
     #expect(plots[1].hoveredIndex == nil)
     #expect(plots[3].hoveredIndex == 7)
@@ -397,10 +413,28 @@ private let stocks = "AAPL MSFT NVDA AMZN META GOOGL AMD TSLA NFLX JPM DIS AVGO 
     try await Task.sleep(for: .milliseconds(150))
     let left = analysis.panes[0].plot
     let right = analysis.panes[1].plot
-    left.pan(0, to: CGPoint(x: left.x(33), y: 120))
+    left.pan(0, to: CGPoint(x: left.x(33), y: 200))
     #expect(left.hoveredIndex == 33 && right.hoveredIndex == 8)
     view.layoutSubtreeIfNeeded()
     let analysisBitmap = try #require(view.bitmapImageRepForCachingDisplay(in: view.bounds))
     view.cacheDisplay(in: view.bounds, to: analysisBitmap)
     try analysisBitmap.representation(using: .png, properties: [:])?.write(to: output.appendingPathComponent("analysis-crosshair.png"))
+
+    // The short preview has no RSI yet. Adding older candles warms up the
+    // same ten hourly bars without changing their prices or timestamps.
+    let store = analysis.panes[1].store
+    let recent = store.chartBars.displayed
+    let first = try #require(recent.first)
+    let settings = store.presets.current.settings
+    #expect(settings.calculate(recent).allSatisfy { $0 == nil })
+    let earlier = (1...30).reversed().map { i in
+        let price = first.open - Double(i) / 10
+        return Candle(time: first.time - i * 3600, open: price, high: price + 1,
+                      low: price - 1, close: price + 0.3, volume: 100)
+    }
+    store.receive(BrokerEvent(id: store.requestID, kind: "history", bars: earlier + recent))
+    try await Task.sleep(for: .milliseconds(150))
+    #expect(settings.calculate(store.chartBars.displayed).suffix(recent.count).allSatisfy { $0 != nil })
+    view.cacheDisplay(in: view.bounds, to: analysisBitmap)
+    try analysisBitmap.representation(using: .png, properties: [:])?.write(to: output.appendingPathComponent("analysis-rsi-loaded.png"))
 }

@@ -419,11 +419,13 @@ struct ConnectionPanel: View {
                 Text(store.history(at: .now)).font(.callout).foregroundStyle(.secondary)
                 if store.provider == .marketData {
                     CreditBalanceView(providers: model.providers)
-                    if let message = store.candleRefreshError ?? model.marketRefresh.message {
+                    if store.candleRefreshError == nil, let message = model.marketRefresh.message {
                         Text(message).font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                     }
-                    Text(store.freshnessNote(at: .now) ?? "Candles are delayed by 15 minutes or one day. Refresh and older pages use API credits.")
-                        .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    let note = store.freshnessNote(at: .now, timeZone: model.settings.timeZone(for: store.instrument))
+                    Text(note ?? "Candles are delayed by 15 minutes or one day. Refresh and older pages use API credits.")
+                        .font(.callout).foregroundStyle(store.candleRefreshError == nil ? Color.secondary : .orange)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
             Button {

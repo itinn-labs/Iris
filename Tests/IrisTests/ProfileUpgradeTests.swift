@@ -2,6 +2,33 @@ import Foundation
 import Testing
 @testable import Iris
 
+@Test @MainActor func upgradeRetainsTabsAndDrawingsWhenSavedSelectionIsStale() throws {
+    let suite = UUID().uuidString
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let id = UUID()
+    let chart = ChartSetup(symbol: "QQQ", interval: .hour, indicators: Indicators(), linkGroup: .blue)
+    let tabs = [
+        Workspace.Configuration(name: "Indices", layout: .single, focus: 1, charts: [chart],
+                                windows: [chart], drawingID: id),
+        Workspace.Configuration(name: "Stocks", layout: .single, focus: 1, charts: [chart, chart],
+                                windows: [], overview: OverviewOptions(), drawingID: UUID())
+    ]
+    let data = String(decoding: try JSONEncoder().encode(tabs), as: UTF8.self)
+    defaults.set(Data("{\"selected\":2,\"workspaces\":\(data)}".utf8), forKey: "workspaces")
+    let drawing = ChartDrawing(symbol: "QQQ", workspace: id, tool: .level, start: DrawingAnchor(time: 1, price: 99))
+    DrawingBook(defaults: defaults).put(drawing)
+    for _ in 0..<2 {
+        let model = StudioModel(defaults: defaults)
+        defer { model.stop() }
+        #expect(model.workspaces.map(\.name) == ["Indices", "Stocks"])
+        #expect(model.workspaces.map(\.focus) == [0, 1])
+        #expect(model.current.drawingID == id && model.current.windows.first?.linkGroup == .blue)
+        #expect(model.drawings.drawings(for: "QQQ", in: model.current.drawingID) == [drawing])
+        model.store.select(.catalog[1], .five)
+    }
+}
+
 @Test @MainActor func upgradeRestoresStudioBeforeWelcomeAndReusesLocalFiles() async throws {
     let source = UUID().uuidString, destination = UUID().uuidString
     let old = try #require(UserDefaults(suiteName: source))

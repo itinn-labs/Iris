@@ -550,6 +550,10 @@ final class CandlePlot: NSView {
             if account.focus != fill { pendingFill = nil }
             else if !bars.isEmpty { revealAccountTrade(fill) }
         }
+        if changed, timeline?.ownsCursor(self) == true {
+            if bars.isEmpty { pointer = nil }
+            syncHover()
+        }
         needsDisplay = true
     }
 
@@ -881,11 +885,41 @@ final class CandlePlot: NSView {
         }
     }
 
+    private func crosshairLevel(at point: CGPoint) -> OverviewTimeline.Level {
+        let pane = pane(at: point)
+        let fraction = pane.map { paneFraction(point.y, in: $0) } ?? (point.y - priceTop) / priceHeight
+        let height = min(1, max(0, fraction))
+        var price: Double?
+        if pane == nil {
+            let indices = index(0)...index(right)
+            let scale = displayedPrices(indices, levels: visibleLevels(indices))
+            price = scale.top - scale.range * height
+        }
+        return OverviewTimeline.Level(pane: pane, fraction: height, instrumentID: instrument.id, price: price)
+    }
+
+    // Each plot converts the shared height using its own scale and pane sizes.
+    func crosshairY(for level: OverviewTimeline.Level, top: Double, range: Double) -> CGFloat? {
+        switch level.pane {
+        case nil:
+            if level.instrumentID == instrument.id, let price = level.price {
+                return priceTop + (top - price) / range * priceHeight
+            }
+            return priceTop + level.fraction * priceHeight
+        case .rsi: return indicators.rsi ? rsiTop + level.fraction * rsiHeight : nil
+        case .wave: return hasWave ? waveTop + level.fraction * waveHeight : nil
+        }
+    }
+
+    private func syncHover() {
+        guard let timeline else { return }
+        timeline.hover(localHoveredIndex.map { timeKey(data[$0]) }, from: self, isDate: !interval.isIntraday,
+                       level: pointer.map(crosshairLevel))
+    }
+
     private func hover(_ point: CGPoint?) {
         pointer = point.flatMap { $0.x >= 0 && $0.y >= legendHeight && $0.x <= right && $0.y < bottom && !data.isEmpty ? $0 : nil }
-        if let timeline {
-            timeline.hover(localHoveredIndex.map { timeKey(data[$0]) }, from: self, isDate: !interval.isIntraday)
-        }
+        syncHover()
         let detail = hasWave ? hoveredIndex.flatMap { wavePoints[$0]?.details } : nil
         if toolTip != detail { toolTip = detail }
         inspect?(hoveredIndex.map { data[$0] })
@@ -1048,6 +1082,12 @@ final class CandlePlot: NSView {
         return ((high + low + range) / 2, range)
     }
 
+    private func displayedPrices(_ indices: ClosedRange<Int>, levels: [Level]) -> (top: Double, range: Double) {
+        let fit = port.pinnedPrices ?? fittedPrices(indices, levels: levels)
+        return (exitDrag?.scale.top ?? fit.top - fit.range * port.priceOffset,
+                exitDrag?.scale.range ?? fit.range * port.priceSpan)
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         tradeMarks.removeAll(keepingCapacity: true)
         accountTradeMarks.removeAll(keepingCapacity: true)
@@ -1072,9 +1112,7 @@ final class CandlePlot: NSView {
         let height = priceHeight
         let area = CGRect(x: 0, y: priceTop, width: right, height: height)
         if let exitDrag, exitDrag.scale.area != area || !drawing.editable { self.exitDrag = nil }
-        let fit = port.pinnedPrices ?? fittedPrices(indices, levels: levels)
-        let range = exitDrag?.scale.range ?? fit.range * port.priceSpan
-        let top = exitDrag?.scale.top ?? fit.top - fit.range * port.priceOffset
+        let (top, range) = displayedPrices(indices, levels: levels)
         let axis = (bounds.width + right) / 2
         let scale = window?.backingScaleFactor ?? 2
         func snap(_ v: CGFloat) -> CGFloat { (v * scale).rounded() / scale }
@@ -1093,8 +1131,13 @@ final class CandlePlot: NSView {
         let localCursor = timeline == nil || (overview == nil && (timeline?.ownsCursor(self) == true || timeline?.cursor == nil))
         let synced = localCursor ? nil : synchronizedCursor
         let inspecting = synced.map { 0...right ~= $0.position || $0.index == nil } ?? false
-        let inspectedY = inspecting ? synced?.index.map { min(priceBottom - 11, max(priceTop + 11, y(data[$0].close))) } : nil
-        let cursorY = localCursor ? pointer.map { min(bottom - 11, max(11, $0.y)) } : inspectedY
+        let level = inspecting || timeline?.ownsCursor(self) == true ? timeline?.level : nil
+        let lineY = level.flatMap { crosshairY(for: $0, top: top, range: range) } ?? (localCursor ? pointer?.y : nil)
+        let sharedPrice = level?.instrumentID == instrument.id ? level?.price : nil
+        let cursorY = lineY.map { position in
+            if sharedPrice != nil { return min(priceBottom - 11, max(priceTop + 11, position)) }
+            return min(bottom - 11, max(11, position))
+        }
         let timer = height >= 22 + Self.countdownHeight ? countdown : nil
         let extra = timer == nil ? 0 : Self.countdownHeight
         let badgeY = min(priceBottom - 11 - extra, max(priceTop + 11, priceY))
@@ -1254,15 +1297,12 @@ final class CandlePlot: NSView {
             if 0...right ~= px {
                 line(CGPoint(x: px, y: priceTop), CGPoint(x: px, y: bottom), label, dashed: true)
             }
-            if let i = synced.index, let inspectedY {
+            if let i = synced.index, timeline.level?.pane == nil {
                 let py = y(data[i].close)
                 if priceTop...priceBottom ~= py {
-                    line(CGPoint(x: 0, y: py), CGPoint(x: right, y: py), label, dashed: true)
                     cg.setFillColor(cross.cgColor)
                     cg.fillEllipse(in: CGRect(x: px - 3.5, y: py - 3.5, width: 7, height: 7))
                 }
-                text(priceText(data[i].close), center: CGPoint(x: axis, y: inspectedY),
-                     fill: cross, width: bounds.width - right - 5)
             }
             text(stamp + (synced.index == nil ? " · No bar" : ""),
                  center: CGPoint(x: min(right, max(0, px)), y: (bottom + chartBottom) / 2), fill: cross)
@@ -1271,7 +1311,6 @@ final class CandlePlot: NSView {
             let cross = Ink.color(dark ? 0x505c72 : 0x38435a)
             let stroke = dark ? label : cross.withAlphaComponent(0.68)
             line(CGPoint(x: px, y: legendHeight), CGPoint(x: px, y: bottom), stroke, dashed: true)
-            line(CGPoint(x: 0, y: point.y), CGPoint(x: right, y: point.y), stroke, dashed: true)
             if let i = hoveredIndex {
                 let date = Date(timeIntervalSince1970: Double(data[i].time))
                 let sessions = indicators.sessions ? periods?.spans.filter {
@@ -1285,14 +1324,24 @@ final class CandlePlot: NSView {
                     : crosshairTime(date) + contract + (sessions.isEmpty ? "" : "  ·  " + sessions.joined(separator: " → "))
                 text(stamp, center: CGPoint(x: px, y: (bottom + chartBottom) / 2), fill: cross)
             }
-            let value: String
-            if let pane = pane(at: point) {
-                value = priceText(self.scale(pane).value(at: paneFraction(point.y, in: pane)))
-            } else {
-                value = priceText(top - range * (point.y - priceTop) / height)
+        }
+        if let lineY, let cursorY {
+            let cross = Ink.color(dark ? 0x505c72 : 0x38435a)
+            let stroke = localCursor && !dark ? cross.withAlphaComponent(0.68) : label
+            let outside = sharedPrice != nil && !(priceTop...priceBottom).contains(lineY)
+            if !outside {
+                line(CGPoint(x: 0, y: lineY), CGPoint(x: right, y: lineY), stroke, dashed: true)
             }
-            text(value, center: CGPoint(x: axis, y: min(bottom - 11, max(11, point.y))),
-                 fill: cross, width: bounds.width - right - 5)
+            let value: Double
+            if let sharedPrice {
+                value = sharedPrice
+            } else if let pane = pane(at: CGPoint(x: 0, y: lineY)) {
+                value = self.scale(pane).value(at: paneFraction(lineY, in: pane))
+            } else {
+                value = top - range * (lineY - priceTop) / height
+            }
+            let direction = outside ? (lineY < priceTop ? "↑" : "↓") : ""
+            text(direction + priceText(value), center: CGPoint(x: axis, y: cursorY), fill: cross, width: bounds.width - right - 5)
         }
         if !account.hidden, let simulation { drawSimulation(simulation, cg, indices: indices, y: y) }
         if indicatorHeight > 0 { drawLegend(cg, selected: hoveredIndex ?? data.count - 1) }
@@ -1780,6 +1829,9 @@ private extension CandlePlot {
                 ema.addLine(to: b)
             }
         }
+        // An empty path leaves the plot unclipped, so gradients would fill the
+        // entire pane while RSI is warming up or the visible session has no values.
+        guard !segments.isEmpty else { return }
         cg.saveGState()
         cg.clip(to: CGRect(x: 0, y: rsiTop - 1, width: right, height: rsiHeight + 2))
         func gradient(_ color: NSColor, from: CGFloat, to: CGFloat) {

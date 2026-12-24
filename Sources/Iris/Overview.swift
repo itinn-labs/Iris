@@ -250,7 +250,7 @@ private struct OverviewTile<Reorder: Gesture>: View {
     private var status: some View {
         TimelineView(.periodic(from: .now, by: 5)) { context in
             let value = store.status(at: context.date)
-            let note = store.freshnessNote(at: context.date)
+            let note = store.freshnessNote(at: context.date, timeZone: model.settings.timeZone(for: symbol))
             let warning = value != "Live" && store.source != .demo
             Button { select(); settings = true } label: {
                 ZStack {

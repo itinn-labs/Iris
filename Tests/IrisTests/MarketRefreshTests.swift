@@ -24,8 +24,13 @@ private func utc(_ value: String) -> Date { ISO8601DateFormatter().date(from: va
     #expect(!RefreshRate.off.due(since: nil, at: open, extended: true))
     let mid = MarketMidpoint(price: 123, previousClose: 120, updated: open)
     #expect(mid.status(at: open) == "Live mid")
+    #expect(mid.status(at: open.addingTimeInterval(90)) == "Live mid")
+    #expect(mid.status(at: open.addingTimeInterval(91)) == "Stale mid")
     #expect(mid.status(at: open.addingTimeInterval(150)) == "Stale mid")
-    #expect(mid.status(at: open.addingTimeInterval(901)) == "Delayed mid")
+    #expect(mid.status(at: open.addingTimeInterval(900)) == "Delayed mid")
+    let close = utc("2026-11-27T18:00:00Z")
+    let closingMid = MarketMidpoint(price: 125, previousClose: 120, updated: close.addingTimeInterval(-1))
+    #expect(closingMid.status(at: close) == "Stale mid")
 }
 
 @Test @MainActor func marketCreditsProtectInflightAndIgnoreLateHeaders() throws {
@@ -148,6 +153,12 @@ private actor SampleServer {
     #expect(qqq.price == 205.5 && qqq.previousClose == 200 && qqq.chartPrice == 205.5)
     #expect(qqq.series.candles == original && qqq.chartBars.displayed.last?.close == 100)
     #expect(qqq.status(at: now) == "Live mid · Delayed bars")
+    let zone = TradingPeriods.eastern.timeZone
+    let note = try #require(qqq.freshnessNote(at: now, timeZone: zone))
+    let format = Date.FormatStyle(date: .abbreviated, time: .standard, timeZone: zone)
+    #expect(note.contains(now.formatted(format)))
+    let bar = try #require(qqq.timestamp)
+    #expect(note.contains(bar.formatted(format)))
     #expect(qqq.practiceQuote(at: now) == nil && qqq.forwardBars == nil && qqq.candleSecondsLeft(at: now) == nil)
     #expect(qqq.menuBarTitle(at: now, showChange: true).string.contains("+2.75%"))
     await run.run(stores, providers: providers, manual: false, now: now.addingTimeInterval(59))

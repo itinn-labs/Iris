@@ -49,6 +49,65 @@ private let csvHeader = "time,open,high,low,close,volume\n"
 
 private let testBalance = MarketResponse(Data(), 200, credits: CreditWindow(limit: 100, remaining: 100, reset: .distantFuture))
 
+@Test(arguments: [nil, MarketResponse(Data(), 200), MarketResponse(Data(), 203,
+    credits: CreditWindow(limit: 100, remaining: 100, reset: .distantPast))])
+@MainActor func missingBalanceOnRecheckStopsSpending(_ response: MarketResponse?) async throws {
+    let api = MarketDataAPI(key: { "test" }) { request in
+        #expect(request.url?.path == "/user")
+        guard let response else { throw URLError(.timedOut) }
+        return response
+    }
+    api.credits.finish(0, response: testBalance)
+    await #expect(throws: HistoryError.self) { try await api.checkBalance(for: 0, force: true) }
+    #expect(api.credits.balance(at: .now) == nil)
+    await #expect(throws: HistoryError.self) { _ = try await api.prices(["QQQ"], extended: false) }
+    #expect(api.credits.pending == 0)
+}
+
+@Test @MainActor func simultaneousPriceRequestWaitsForBalanceRecheck() async throws {
+    actor Check {
+        var checking = false
+        func respond(_ request: URLRequest) async throws -> MarketResponse {
+            #expect(request.url?.path == "/user")
+            checking = true
+            try await Task.sleep(for: .milliseconds(50))
+            return MarketResponse(Data(), 200, credits: CreditWindow(limit: 100, remaining: 10, reset: .distantFuture))
+        }
+    }
+    let check = Check()
+    let api = MarketDataAPI(key: { "test" }) { try await check.respond($0) }
+    api.credits.finish(0, response: testBalance)
+    let balance = Task { try await api.checkBalance(for: 0, force: true) }
+    for _ in 0..<100 where await !check.checking { try await Task.sleep(for: .milliseconds(1)) }
+    try #require(await check.checking)
+    await #expect(throws: HistoryError.self) { _ = try await api.prices(["QQQ"], extended: false) }
+    try await balance.value
+    #expect(api.credits.window?.remaining == 10 && api.credits.pending == 0)
+}
+
+@Test func outdatedRefreshCannotReplaceRecentCandleCache() async throws {
+    actor Snapshots {
+        var calls = 0
+        func next() -> MarketResponse {
+            calls += 1
+            let older = Data(#"{"s":"ok","t":[1767709800],"o":[99],"h":[104],"l":[98],"c":[100],"v":[12]}"#.utf8)
+            return MarketResponse(calls == 1 ? payload : older, 203)
+        }
+    }
+    let snapshots = Snapshots()
+    let api = MarketDataAPI(key: { "test" }) { request in
+        if request.url?.path == "/user" { return testBalance }
+        return await snapshots.next()
+    }
+    let fresh = try await api.candles(qqq, resolution: .five, before: nil, refresh: false)
+    await #expect(throws: HistoryError.self) {
+        _ = try await api.candles(qqq, resolution: .five, before: nil, refresh: true)
+    }
+    let reopened = try await api.candles(qqq, resolution: .five, before: nil, refresh: false)
+    #expect(reopened == fresh)
+    #expect(await snapshots.calls == 2)
+}
+
 private actor Recorder {
     var urls = [URL]()
     func respond(_ request: URLRequest) async throws -> MarketResponse {
@@ -109,6 +168,8 @@ private actor Recorder {
     try await waitForHistory(right)
     #expect(right.source == .historical && right.price == 104)
     #expect(right.status(at: .now).contains("Delayed") && right.menuBarQuote(at: .now).status == "History")
+    let candle = try #require(right.timestamp)
+    #expect(right.freshnessNote(at: .now)?.contains(candle.formatted(date: .abbreviated, time: .standard)) == true)
     #expect(right.forwardBars == nil && right.practiceQuote(at: .now) == nil && right.candleSecondsLeft(at: .now) == nil)
     right.presets.current.waveTrend = true
     #expect(right.wavePending && !right.paging.busy)

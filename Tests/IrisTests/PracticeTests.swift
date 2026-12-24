@@ -211,6 +211,23 @@ private func plan(_ config: StrategyConfiguration, time: Int) -> ForwardPlan {
     #expect(desk.selected?.fills.count == 2 && desk.selected?.fills.last?.price == 94)
 }
 
+@Test @MainActor func practiceMarksStaySeparateAcrossPriceSources() throws {
+    let desk = IrisPaper(url: nil)
+    let live = account(), demo = account("Offline", .demo)
+    #expect(desk.create(live))
+    try desk.manual(account: live.id, quote: quote(100), size: 2, expected: nil, stop: 95, at: start)
+    let position = try #require(desk.selected?.positions["MES"])
+    let now = start + 10
+    desk.observe(quote(102, now), now: now, account: live.id)
+    #expect(desk.create(demo))
+    try desk.manual(account: demo.id, quote: quote(200, now, mes, .demo), size: -1, expected: nil, at: now)
+    let other = try #require(desk.selected?.positions["MES"])
+    #expect(desk.price(position, source: .live, now: now)?.price == 102)
+    desk.observe(quote(94, now - 1), now: now, account: live.id)
+    #expect(desk.accounts.first?.positions["MES"] == position)
+    #expect(desk.price(other, source: .demo, now: now)?.price == 200)
+}
+
 @Test func practiceCashAndCostBasis() throws {
     var a = account()
     try a.fill(quote(100), size: 2, at: start, reason: "Test")
@@ -306,6 +323,34 @@ private func plan(_ config: StrategyConfiguration, time: Int) -> ForwardPlan {
     }
 }
 
+@Test @MainActor func practiceFailedExitSaveKeepsLastCommittedPosition() throws {
+    let dir = URL.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let url = dir.appending(path: "journal.json"), backup = dir.appending(path: "saved.json")
+    let paper = IrisPaper(url: url), a = account()
+    let wave = WaveStrategy(interval: .five, settings: WaveTrend(hourly: false), schedule: .all)
+    let bars = waveBars(from: start), time = bars[63].time
+    let run = plan(.init(indicators: StrategyIndicators(wave: wave)), time: time - 1)
+    #expect(paper.create(a))
+    #expect(paper.start(run, account: a.id, quote: quote(109, run.started), at: run.started))
+    paper.baseline(a.id, candle: bars[62].time)
+    paper.observe(quote(109, time), now: time, account: a.id, bars: Array(bars[...63]))
+    let entered = try #require(paper.selected?.positions["MES"])
+    // Make the destination unwritable without relying on process permissions.
+    try FileManager.default.moveItem(at: url, to: backup)
+    try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+    paper.observe(quote(70, time + 1), now: time + 1, account: a.id)
+    #expect(paper.failure != nil && paper.runs.isEmpty)
+    #expect(paper.selected?.positions["MES"] == entered && paper.selected?.fills.count == 1)
+
+    let restored = IrisPaper(url: backup)
+    #expect(restored.runs.isEmpty && restored.selected?.positions["MES"] == entered)
+    for _ in 0..<2 { restored.observe(quote(69, time + 2), now: time + 2, account: a.id) }
+    let saved = try #require(IrisPaper(url: backup).selected)
+    #expect(saved.fills.count == 2 && saved.fills.last?.test == run.id && saved.fills.last?.reason == "Target")
+    #expect(saved.positions.isEmpty && saved.balance == 10195)
+}
+
 @Test @MainActor func practiceAttachEditAndRemoveExits() throws {
     let url = URL.temporaryDirectory.appending(path: UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: url) }
@@ -344,6 +389,27 @@ private func plan(_ config: StrategyConfiguration, time: Int) -> ForwardPlan {
     #expect(restored.selected?.fills.last?.net == 60 && restored.selected?.fills.last?.reason == "Target")
 }
 
+@Test @MainActor func practiceEditedExitsIgnoreEarlierTradesAfterRestart() throws {
+    let url = URL.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: url) }
+    let desk = IrisPaper(url: url)
+    let a = account()
+    #expect(desk.create(a))
+    try desk.manual(account: a.id, quote: quote(100), size: 2, expected: nil, at: start)
+    let before = try #require(desk.selected?.positions["MES"])
+    let edit = start + 30
+    try desk.updateExits(account: a.id, position: before, quote: quote(104, edit), stop: 102, target: 110, at: edit)
+
+    let restored = IrisPaper(url: url)
+    // This quote is fresh by age, but the new stop did not exist when it traded.
+    restored.observe(quote(100, edit - 5), now: edit + 1, account: a.id)
+    #expect(restored.selected?.fills.count == 1)
+    restored.observe(quote(111, edit + 2), now: edit + 2, account: a.id)
+    let saved = try #require(IrisPaper(url: url).selected)
+    #expect(saved.fills.count == 2 && saved.fills.last?.reason == "Target")
+    #expect(saved.balance == 10100)
+}
+
 @Test @MainActor func practiceShortExitsUseCurrentPrice() throws {
     let desk = IrisPaper(url: nil)
     let a = account()
@@ -360,11 +426,63 @@ private func plan(_ config: StrategyConfiguration, time: Int) -> ForwardPlan {
     #expect(desk.selected?.positions.isEmpty == true)
 }
 
-@Test @MainActor func practiceWaveForwardOnlyAndNoReplay() throws {
-    let bars = (0..<90).map { i in
+private func waveBars(from time: Int) -> [Candle] {
+    (0..<90).map { i in
         let price = 100 + sin(Double(i) / 8) * 10
-        return Candle(time: start + i * 300, open: price, high: price + 1, low: price - 1, close: price, volume: 1)
+        return Candle(time: time + i * 300, open: price, high: price + 1, low: price - 1, close: price, volume: 1)
     }
+}
+
+@Test @MainActor func practiceStockSignalKeepsSubcentFillAndReconcilesAtClose() throws {
+    let open = Int(ISO8601DateFormatter().date(from: "2026-12-23T14:30:00Z")!.timeIntervalSince1970)
+    let bars = waveBars(from: open)
+    let rules = WaveStrategy(interval: .five, settings: WaveTrend(hourly: false), schedule: .intraday)
+    let config = StrategyConfiguration(indicators: StrategyIndicators(wave: rules))
+    let time = bars[63].time, close = open + 390 * 60
+    let plan = ForwardPlan(name: "Intraday", symbol: qqq.id, expiry: nil, interval: .five, hours: .regular,
+                           strategy: config, quantity: 10, started: time - 1)
+    let paper = IrisPaper(url: nil)
+    let a = account()
+    #expect(paper.create(a))
+    #expect(paper.start(plan, account: a.id, quote: quote(109, time - 1, qqq), at: time - 1))
+    paper.baseline(a.id, candle: bars[62].time)
+    paper.observe(quote(109.004, time, qqq), now: time, account: a.id, bars: Array(bars[...63]))
+    let p = try #require(paper.selected?.positions[qqq.id])
+    #expect(p.size == -10 && p.average == 109.004)
+    #expect(p.stop == 110.50 && p.target == 107.50)
+    paper.observe(quote(108, close - 1, qqq), now: close + 1, account: a.id)
+    #expect(paper.selected?.positions[qqq.id] == p)
+    for _ in 0..<2 { paper.observe(quote(108.04, close + 2, qqq), now: close + 2, account: a.id) }
+    let result = try #require(paper.selected)
+    #expect(result.positions.isEmpty && result.fills.count == 2 && result.fills.last?.reason == "EOD")
+    #expect(result.fills.last?.net == 9.44 && result.balance == 10009.44)
+    #expect(result.fills.allSatisfy { $0.test == plan.id })
+}
+
+@Test @MainActor func practicePriceExitWinsEvenWhenBarArrivesAfterQuote() throws {
+    let bars = waveBars(from: start)
+    let wave = WaveStrategy(interval: .five, settings: WaveTrend(hourly: false), schedule: .all)
+    let config = StrategyConfiguration(indicators: StrategyIndicators(wave: wave))
+    let run = plan(config, time: bars[62].time + 10)
+    for quoteFirst in [false, true] {
+        let paper = IrisPaper(url: nil)
+        let a = account()
+        #expect(paper.create(a))
+        #expect(paper.start(run, account: a.id, quote: quote(110, run.started), at: run.started))
+        paper.baseline(a.id, candle: bars[62].time)
+        for i in 63...89 {
+            // The short hits its stop just as the long setup becomes actionable.
+            let tick = quote(i == 89 ? 150 : 109, bars[i].time)
+            if quoteFirst { paper.observe(tick, now: tick.time, account: a.id, bars: Array(bars[..<i])) }
+            paper.observe(tick, now: tick.time, account: a.id, bars: Array(bars[...i]))
+        }
+        #expect(paper.selected?.fills.map(\.reason) == ["Signal", "Stop"])
+        #expect(paper.selected?.positions.isEmpty == true)
+    }
+}
+
+@Test @MainActor func practiceWaveForwardOnlyAndNoReplay() throws {
+    let bars = waveBars(from: start)
     let rules = WaveStrategy(interval: .five, settings: WaveTrend(hourly: false), schedule: .all)
     let config = StrategyConfiguration(indicators: StrategyIndicators(wave: rules))
     let paper = IrisPaper(url: nil)
@@ -571,8 +689,8 @@ private func plan(_ config: StrategyConfiguration, time: Int) -> ForwardPlan {
     desk.visible = true
     let a = account("Demo", .demo)
     #expect(desk.create(a))
-    let now = Int(Date.now.timeIntervalSince1970)
-    let q = quote(100, now, mes, .demo)
+    var now = Int(Date.now.timeIntervalSince1970)
+    var q: PracticeQuote { quote(100, now, mes, .demo) }
     try desk.manual(account: a.id, quote: q, size: 2, expected: nil, at: now)
     let bars = (0..<90).map { i in
         let open = 100 + 5 * sin(Double(i - 89) / 8)
@@ -650,6 +768,8 @@ private func plan(_ config: StrategyConfiguration, time: Int) -> ForwardPlan {
     try drop(move(sl, 101))
     #expect(position?.stop == 98)
     let pending = try move(sl, 96)
+    // Chart gestures use wall time. The stop tick must follow the actual edit.
+    now = Int(Date.now.timeIntervalSince1970)
     desk.observe(quote(97, now, mes, .demo), now: now, account: a.id)
     #expect(position == nil && desk.selected?.fills.last?.reason == "Stop")
     try desk.manual(account: a.id, quote: q, size: -2, expected: nil, at: now)

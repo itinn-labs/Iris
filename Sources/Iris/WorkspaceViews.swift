@@ -377,7 +377,7 @@ struct ChartTile: View {
             TimelineView(.periodic(from: .now, by: 5)) { context in
                 let status = store.status(at: context.date)
                 Text(status).foregroundStyle(.secondary).font(.system(size: 11))
-                    .help(store.freshnessNote(at: context.date) ?? status)
+                    .help(store.freshnessNote(at: context.date, timeZone: model.settings.timeZone(for: store.instrument)) ?? status)
             }
             .layoutPriority(1)
         }

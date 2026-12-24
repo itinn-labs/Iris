@@ -410,7 +410,7 @@ struct Dashboard: View {
                 }
                 if overview && !compact { Text(instrument.symbol).bold() }
                 Text(status).fontWeight(.medium).layoutPriority(1)
-                    .help(store.freshnessNote(at: context.date) ?? fullStatus)
+                    .help(store.freshnessNote(at: context.date, timeZone: model.settings.timeZone(for: instrument)) ?? fullStatus)
                 if let date = store.midpoint?.updated ?? store.timestamp {
                     ViewThatFits(in: .horizontal) {
                         Text("·  " + timestamp(date)).fixedSize()
@@ -440,7 +440,7 @@ struct Dashboard: View {
                         Button { help.toggle() } label: { Image(systemName: "questionmark.circle").font(.system(size: 14)).iconTarget() }
                             .buttonStyle(.plain).iconHelp("Overview controls")
                             .popover(isPresented: $help) {
-                                Text("Sync links pan, zoom and crosshairs by time. Hover to compare closing prices. A gap means there’s no matching candle.\n\nDrag a chart to pan, scroll or pinch to zoom, or drag either axis. Toolbar zoom always affects all charts.\n\nClick to enlarge, double-click to open a window or drag a header to reorder. Option-scroll to move through the grid.")
+                                Text("Sync links pan, zoom and crosshairs. The vertical line tracks time. The horizontal line follows the same relative height on different tickers. A dot marks the candle’s close. No bar means the ticker has no candle at that time.\n\nDrag a chart to pan, scroll or pinch to zoom, or drag either axis. Toolbar zoom always affects all charts.\n\nClick to enlarge, double-click to open a window or drag a header to reorder. Option-scroll to move through the grid.")
                                     .fixedSize(horizontal: false, vertical: true).frame(width: 275).padding()
                             }
                     } else {

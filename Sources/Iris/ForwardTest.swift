@@ -4,6 +4,7 @@ import Foundation
 struct ForwardTest {
     let plan: ForwardPlan
     var lastBar: Int?
+    var lastForcedExit: Int?
     var nextEntry = 0
     var status = "Waiting for a new candle"
 
@@ -40,7 +41,10 @@ struct ForwardTest {
         }
         guard current.time > previous, quote.time >= current.time else { return Decision() }
         lastBar = current.time
-        guard current.time > plan.started, now - current.time <= 30, bars.count >= 2 else {
+        // A stop, target or scheduled exit can arrive before the corresponding bar.
+        // That bar's opening signal must not reopen the position after the exit.
+        guard current.time > (lastForcedExit ?? plan.started) else { return Decision() }
+        guard now - current.time <= 30, bars.count >= 2 else {
             status = "Skipped late candle"
             return Decision()
         }

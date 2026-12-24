@@ -4,7 +4,15 @@ import AppKit
 @MainActor final class OverviewTimeline {
     private weak var workspace: Workspace?
     private weak var cursorOwner: CandlePlot?
+    struct Level: Equatable {
+        let pane: OscillatorPane?
+        let fraction: CGFloat
+        let instrumentID: String
+        let price: Double?
+    }
+
     private(set) var cursor: Int?
+    private(set) var level: Level?
     private(set) var cursorIsDate = false
     private(set) var view = Viewport()
     private(set) var anchor: Int?
@@ -69,20 +77,24 @@ import AppKit
 
     func ownsCursor(_ source: CandlePlot) -> Bool { cursorOwner === source }
 
-    func hover(_ stamp: Int?, from source: CandlePlot, isDate: Bool = false) {
+    func hover(_ stamp: Int?, from source: CandlePlot, isDate: Bool = false, level: Level? = nil) {
         guard stamp != nil || cursorOwner === source else { return }
-        let changedOwner = cursorOwner !== source
+        let changedCandle = cursorOwner !== source || cursor != stamp || cursorIsDate != isDate
+        guard changedCandle || self.level != level else { return }
         cursorOwner = stamp == nil ? nil : source
-        guard changedOwner || cursor != stamp || cursorIsDate != isDate else { return }
         cursor = stamp
         cursorIsDate = isDate
+        self.level = stamp == nil ? nil : level
         for pane in workspace?.visible ?? [] where pane.plot !== source {
-            pane.plot.cursorChanged()
+            // Moving vertically over a candle only needs a redraw.
+            if changedCandle { pane.plot.cursorChanged() }
+            else { pane.plot.needsDisplay = true }
         }
     }
 
     func clear() {
         cursor = nil
+        level = nil
         cursorIsDate = false
         cursorOwner = nil
         for pane in workspace?.visible ?? [] { pane.plot.cursorChanged() }

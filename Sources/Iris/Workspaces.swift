@@ -213,15 +213,21 @@ final class StudioModel {
         port = defaults.object(forKey: "port") as? Int ?? savedHost.livePort
         if let data = defaults.data(forKey: "workspaces"),
            let saved = try? JSONDecoder().decode(Saved.self, from: data),
-           saved.workspaces.indices.contains(saved.selected),
+           !saved.workspaces.isEmpty,
            saved.workspaces.allSatisfy({ config in
-               let count = config.overview == nil ? config.layout.count : config.charts.count
-               return config.charts.count >= count && (0..<count).contains(config.focus)
+               config.charts.count >= (config.overview == nil ? config.layout.count : 1)
            }) {
             let restored = saved.workspaces.map { Workspace($0, defaults: defaults, library: library) }
+            // A stale tab or pane index should never discard otherwise usable charts and drawing IDs.
+            let selected = restored.indices.contains(saved.selected) ? saved.selected : 0
+            var repair = selected != saved.selected || saved.workspaces.contains { $0.drawingID == nil }
+            for workspace in restored where !workspace.visible.indices.contains(workspace.focus) {
+                workspace.focus = 0
+                repair = true
+            }
             workspaces = restored
-            current = restored[saved.selected]
-            if saved.workspaces.contains(where: { $0.drawingID == nil }) { save() }
+            current = restored[selected]
+            if repair { save() }
         } else {
             let first = ChartPane(store: MarketStore(defaults: defaults, library: library))
             let workspace = Workspace(name: "Main", panes: [first])

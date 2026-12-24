@@ -54,8 +54,7 @@ final class MarketCredits {
         didSet {
             if sleeping {
                 generation += 1
-                window = nil
-                projected = nil
+                discardBalance()
             }
         }
     }
@@ -65,6 +64,11 @@ final class MarketCredits {
     func balance(at now: Date) -> CreditWindow? {
         guard let window, window.reset > now else { return nil }
         return window
+    }
+
+    func discardBalance() {
+        window = nil
+        projected = nil
     }
 
     func check(_ cost: Int, now: Date = .now) throws {

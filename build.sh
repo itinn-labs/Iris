@@ -82,6 +82,8 @@ fi
 swift Packaging/Icon.swift "$work/Iris.iconset"
 iconutil -c icns "$work/Iris.iconset" -o "$resources/Iris.icns"
 bash Packaging/Sign.sh "$app" --sign -
+# The release CLI uses umask 077. Only the finished app is shared in /Applications.
+chmod -R a+rX,go-w "$app"
 codesign --verify --deep --strict --all-architectures "$app"
 mv "$app" "$output/"
 echo "$output/Iris.app"

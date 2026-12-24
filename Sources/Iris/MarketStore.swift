@@ -908,13 +908,19 @@ final class MarketStore {
         return (tradeTime.map(age), quoteReceived.map(age), bidAskChanged.map(age), historyReceived ? lastBarUpdate.map(age) : nil)
     }
 
-    func freshnessNote(at now: Date) -> String? {
-        if let midpoint {
-            let quote = midpoint.updated.formatted(date: .abbreviated, time: .standard)
-            let bar = timestamp?.formatted(date: .abbreviated, time: .standard) ?? "unavailable"
-            return "MarketData.app midpoint as of \(quote). Delayed candle starts at \(bar)."
+    func freshnessNote(at now: Date, timeZone: TimeZone = .current) -> String? {
+        if provider == .marketData {
+            let format = Date.FormatStyle(date: .abbreviated, time: .standard, timeZone: timeZone)
+                .timeZone(.specificName(.short))
+            var notes = [String]()
+            if let midpoint { notes.append("MarketData.app midpoint as of \(midpoint.updated.formatted(format)).") }
+            if let latest = builder.latest {
+                let bar = Date(timeIntervalSince1970: Double(latest.time))
+                notes.append("Latest delayed candle starts at \(bar.formatted(format)).")
+            }
+            if let candleRefreshError { notes.append(candleRefreshError) }
+            return notes.isEmpty ? nil : notes.joined(separator: " ")
         }
-        if let candleRefreshError { return candleRefreshError }
         guard source == .connected else { return nil }
         if connectionStale(at: now) { return "No response from the broker for over 90 seconds." }
         switch quotes(at: now) {
