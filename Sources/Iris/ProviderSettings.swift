@@ -104,9 +104,11 @@ struct RefreshSettingsView: View {
                     }
                 }
             }
+            let charts = Set((model.current.active.map(\.store) + model.watchStores)
+                .filter { $0.provider == .marketData }.map { $0.instrument.marketSymbol })
+            let additional = Set(model.alertPrices.map { $0.instrument.marketSymbol }).subtracting(charts)
             MarketRefreshSettings(providers: model.providers, refresh: model.marketRefresh,
-                                  symbols: Set(model.current.active.filter { $0.store.provider == .marketData }
-                                    .map { $0.store.instrument.marketSymbol }).count)
+                                  symbols: charts.count, alertPrices: additional.count)
         }
         .formStyle(.grouped)
     }

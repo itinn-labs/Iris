@@ -413,3 +413,62 @@ private actor SampleServer {
     #expect(model.store.price == 100)
     #expect(await server.candles == 2)
 }
+
+@Test @MainActor func watchlistCreditProtectionAndSharedRefresh() async throws {
+    let suite = UUID().uuidString
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let server = SampleServer(limit: 15)
+    let model = try await grid(defaults, server: server, symbols: Array(stocks.prefix(2)))
+    defer { model.stop() }
+    let charts = model.current.panes.map(\.store)
+    model.watchlists.add(Array(stocks.prefix(3)))
+    #expect(model.includingWatchlist(charts).count == 2)
+    model.watchlists.quickOpen = true
+    let combined = model.includingWatchlist(charts)
+    #expect(combined.count == 3 && model.watchFeeds.count == 1)
+    let extra = try #require(combined.last)
+    for _ in 0..<200 where extra.price == nil { try await Task.sleep(for: .milliseconds(10)) }
+    #expect(extra.price == 100)
+    #expect(await server.candles == 3)
+    #expect(extra.watchQuote(at: .now).status.contains("Delayed"))
+    await model.marketRefresh.run(combined, providers: model.providers, manual: true)
+    #expect(await server.candles == 3)
+    #expect(await server.batches.isEmpty)
+    #expect(model.marketRefresh.message != nil)
+    model.watchlists.quickOpen = false
+    #expect(model.includingWatchlist(charts).count == 2)
+}
+
+@Test @MainActor func alertMidpointOnlyRefreshAndReserve() async throws {
+    let suite = UUID().uuidString
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let server = SampleServer(limit: 13)
+    let model = try await grid(defaults, server: server, symbols: [stocks[0]])
+    defer { model.stop() }
+    let rule = AlertRule(symbol: "QQQ", source: .midpoint, metric: .movement, threshold: 2.5)
+    model.alerts.save(rule)
+    let background = try #require(model.alertPrices.first)
+    let now = utc("2025-03-10T14:00:00Z")
+    background.receiveMidpoint(MarketMidpoint(price: 210, previousClose: 200, updated: now.addingTimeInterval(-900)), now: now)
+    #expect(model.alerts.history.isEmpty)
+    model.providers.refresh.extended = true
+    let early = utc("2025-03-10T12:00:00Z")
+    await model.marketRefresh.run([], providers: model.providers, manual: false, now: early, alertPrices: model.alertPrices)
+    #expect(await server.batches.isEmpty)
+    model.providers.refresh.reserve = 12
+    await model.marketRefresh.run([], providers: model.providers, manual: true, now: now, alertPrices: model.alertPrices)
+    #expect(await server.batches.isEmpty)
+    #expect(model.alertStatus(rule, at: early) == "Waiting for US session")
+    #expect(model.alertStatus(rule, at: now) == "Credit reserve reached")
+    model.providers.refresh.reserve = 10
+    await model.marketRefresh.run([], providers: model.providers, manual: true, now: now, alertPrices: model.alertPrices)
+    #expect(await server.batches == [["QQQ"]])
+    #expect(await server.candles == 1)
+    #expect(model.alerts.history.first?.price == 205.5 && model.alertPrices.isEmpty)
+    #expect(model.watchFeeds.isEmpty)
+    model.alerts.save(rule)
+    model.providers.refresh.hybrid = false
+    #expect(model.watchFeeds.isEmpty)
+}

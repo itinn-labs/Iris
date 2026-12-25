@@ -89,42 +89,23 @@ struct Dashboard: View {
             }
             if compact || windowPane != nil {
                 chart
-            } else if let options = model.current.overview {
-                OverviewGrid(model: model, workspace: model.current, options: options, search: $search, settings: $settings)
-                    .id(model.current.id)
             } else {
-                let layout = model.current.layout
-                if model.practice.visible, let account = model.practice.selected {
+                if !overview, model.practice.visible, let account = model.practice.selected {
                     QuickPaperTrade(model: model, account: account, instrument: instrument)
                         .id(account.id.uuidString + instrument.id)
                     Divider()
                 }
-                GeometryReader { area in
-                    let width = area.size.width / CGFloat(layout.columns)
-                    let available = area.size.height / CGFloat(layout.rows)
-                    let height = model.portfolio.expanded ? max(layout.rows == 2 ? 190 : 150, available) : available
-                    let grid = ForEach(Array(model.current.visible.enumerated()), id: \.element.id) { index, pane in
-                        let active = index == model.current.focus
-                        ChartTile(model: model, pane: pane, index: index, single: layout == .single,
-                                  search: $search, settings: $settings, inspection: $inspected, openSettings: openSettings)
-                            .frame(width: width, height: height)
-                            .clipped()
-                            .overlay {
-                                if layout != .single {
-                                    Rectangle().strokeBorder(active ? accent : Color.secondary.opacity(0.25), lineWidth: active ? 2 : 0.5)
-                                        .allowsHitTesting(false)
-                                }
-                            }
-                            .position(x: width * (CGFloat(index % layout.columns) + 0.5),
-                                      y: height * (CGFloat(index / layout.columns) + 0.5))
+                HStack(spacing: 0) {
+                    if model.watchlists.sidebar {
+                        WatchlistPanel(model: model, accent: accent)
+                            .frame(width: 304).background(chrome)
+                        Divider()
                     }
-                    if height > available {
-                        ScrollView {
-                            ZStack(alignment: .topLeading) { grid }
-                                .frame(width: area.size.width, height: height * CGFloat(layout.rows))
-                        }
+                    if let options = model.current.overview {
+                        OverviewGrid(model: model, workspace: model.current, options: options, search: $search, settings: $settings)
+                            .id(model.current.id)
                     } else {
-                        grid
+                        analysisGrid
                     }
                 }
             }
@@ -141,7 +122,10 @@ struct Dashboard: View {
         .frame(width: compact ? 470 : nil, height: compact ? quickHeight : nil)
         .showIconHints()
         .overlay {
-            if search {
+            if compact && model.watchlists.quickOpen {
+                WatchlistPanel(model: model, accent: accent, manage: openStudio)
+                    .background(chrome)
+            } else if search {
                 ZStack(alignment: .topLeading) {
                     Color.clear.contentShape(Rectangle()).onTapGesture { search = false }
                     SymbolPicker(store: store, settings: model.settings, excluded: overview ?
@@ -160,6 +144,38 @@ struct Dashboard: View {
         .onDisappear { inspected = nil; search = false }
     }
 
+    private var analysisGrid: some View {
+        let layout = model.current.layout
+        return GeometryReader { area in
+            let width = area.size.width / CGFloat(layout.columns)
+            let available = area.size.height / CGFloat(layout.rows)
+            let height = model.portfolio.expanded ? max(layout.rows == 2 ? 190 : 150, available) : available
+            let grid = ForEach(Array(model.current.visible.enumerated()), id: \.element.id) { index, pane in
+                let active = index == model.current.focus
+                ChartTile(model: model, pane: pane, index: index, single: layout == .single,
+                          search: $search, settings: $settings, inspection: $inspected, openSettings: openSettings)
+                    .frame(width: width, height: height)
+                    .clipped()
+                    .overlay {
+                        if layout != .single {
+                            Rectangle().strokeBorder(active ? accent : Color.secondary.opacity(0.25), lineWidth: active ? 2 : 0.5)
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .position(x: width * (CGFloat(index % layout.columns) + 0.5),
+                              y: height * (CGFloat(index / layout.columns) + 0.5))
+            }
+            if height > available {
+                ScrollView {
+                    ZStack(alignment: .topLeading) { grid }
+                        .frame(width: area.size.width, height: height * CGFloat(layout.rows))
+                }
+            } else {
+                grid
+            }
+        }
+    }
+
     private var quickHeight: CGFloat {
         let indicators = store.presets.current
         return 412 + (indicators.rsi ? 68 : 0) + (indicators.waveTrend || store.simulation?.indicators.wave?.showPane == true ? 80 : 0)
@@ -176,6 +192,7 @@ struct Dashboard: View {
                   activate: { [weak model, compact] in
                       model?.settings.usage.record(compact ? .quick : .studio)
                   },
+                  alerts: model.alertLayer(for: store),
                   drawings: model.drawingLayer(instrument, editable: !compact),
                   account: compact ? AccountOverlay(hidden: model.tradesHidden) : model.accountOverlay(for: instrument),
                   practice: compact ? nil : model.practice,
@@ -432,6 +449,11 @@ struct Dashboard: View {
                         .buttonStyle(.plain).foregroundStyle(accent).help("\(store.strategyIndicators.name) · Simulation only")
                         Spacer(minLength: 0)
                     }
+                    Button { model.alerts.present(instrument, nil, false, from: store) } label: {
+                        Image(systemName: model.alerts.unread ? "bell.badge.fill" : "bell")
+                            .font(.system(size: 14)).foregroundStyle(model.alerts.unread ? accent : .secondary).iconTarget()
+                    }
+                    .buttonStyle(.plain).iconHelp("Manage alerts and notification history (⌘2)").accessibilityLabel("Alerts")
                     TimeZoneButton(settings: model.settings, instrument: instrument, compact: true)
                     Divider().frame(height: 14).padding(.horizontal, 4)
                     Button(action: openSettings) { Image(systemName: "gearshape").font(.system(size: 14)).iconTarget() }
@@ -449,8 +471,19 @@ struct Dashboard: View {
                             .popover(isPresented: $help) { GestureHelp() }
                     }
                 } else {
+                    if model.alerts.unread {
+                        Button { model.alerts.present(instrument, nil, false, from: store) } label: {
+                            Image(systemName: "bell.badge.fill").foregroundStyle(accent).iconTarget(27, 27)
+                        }.buttonStyle(.plain).accessibilityLabel("Unread alerts").iconHelp("Open alerts and history")
+                    }
+                    Button { model.watchlists.quickOpen = true } label: {
+                        Image(systemName: "list.bullet").font(.system(size: 14, weight: .medium)).iconTarget(27, 27)
+                    }
+                    .buttonStyle(.plain).accessibilityLabel("Watchlists")
+                    .iconHelp("Open watchlists and switch the quick chart")
                     sourceButton.fixedSize()
                     Menu {
+                        Button("Alerts…", systemImage: "bell") { model.alerts.present(instrument, nil, false, from: store) }
                         Button("Settings…", action: openSettings)
                         Button("Reset chart") { plot.reset() }
                         Divider()

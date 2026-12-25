@@ -26,6 +26,19 @@ struct WorkspaceSetup: View {
                     Text("Choose tickers to share a timeframe, session and indicators.")
                         .font(.callout).foregroundStyle(.secondary)
                 }
+                let lists = model.watchlists.lists.filter { !$0.symbols.isEmpty }
+                if !lists.isEmpty {
+                    Menu("Add from watchlist") {
+                        ForEach(lists) { list in
+                            let excluded = Set(picks.map(\.id) + (creating ? [] : model.current.panes.map { $0.store.instrument.id }))
+                            let items = list.symbols.filter { !excluded.contains($0) }
+                            Button("\(list.name) · \(items.count)") {
+                                picks += items.compactMap { Instrument.find($0, names: model.settings.symbolNames) }
+                                if creating && name.isEmpty { name = list.name }
+                            }.disabled(items.isEmpty)
+                        }
+                    }
+                }
                 SymbolPicker(store: model.store, settings: model.settings, picks: $picks,
                              excluded: creating ? [] : Set(model.current.panes.map { $0.store.instrument.id })) { dismiss() }
             }
@@ -82,31 +95,36 @@ struct OverviewGrid: View {
         GeometryReader { area in
             let layout = OverviewLayout(count: tiles.count, size: area.size)
             let columns = Array(repeating: GridItem(.flexible(), spacing: 1), count: layout.columns)
-            ScrollView {
-                LazyVGrid(columns: columns, spacing: 1) {
-                    ForEach(Array(tiles.enumerated()), id: \.element.id) { index, pane in
-                        let reorder = DragGesture(minimumDistance: 6, coordinateSpace: .named("overviewGrid"))
-                            .updating($drag) { value, state, _ in
-                                guard tiles.count > 1 else { return }
-                                state = (pane.id, layout.destination(value.location, count: tiles.count))
-                            }
-                            .onEnded { value in
-                                if tiles.count > 1, let to = layout.destination(value.location, count: tiles.count) {
-                                    model.moveTile(pane, to: to)
+            ScrollViewReader { reader in
+                ScrollView {
+                    LazyVGrid(columns: columns, spacing: 1) {
+                        ForEach(Array(tiles.enumerated()), id: \.element.id) { index, pane in
+                            let reorder = DragGesture(minimumDistance: 6, coordinateSpace: .named("overviewGrid"))
+                                .updating($drag) { value, state, _ in
+                                    guard tiles.count > 1 else { return }
+                                    state = (pane.id, layout.destination(value.location, count: tiles.count))
                                 }
-                            }
-                        OverviewTile(model: model, pane: pane, options: options, search: $search, settings: $settings,
-                                     reorder: reorder)
-                            .frame(height: layout.height)
-                            .opacity(drag?.source == pane.id ? 0.55 : 1)
-                            .overlay {
-                                if drag?.target == index {
-                                    Rectangle().strokeBorder(Color.accentColor, lineWidth: 2).allowsHitTesting(false)
+                                .onEnded { value in
+                                    if tiles.count > 1, let to = layout.destination(value.location, count: tiles.count) {
+                                        model.moveTile(pane, to: to)
+                                    }
                                 }
-                            }
+                            OverviewTile(model: model, pane: pane, options: options, search: $search, settings: $settings,
+                                         reorder: reorder)
+                                .frame(height: layout.height)
+                                .opacity(drag?.source == pane.id ? 0.55 : 1)
+                                .overlay {
+                                    if drag?.target == index {
+                                        Rectangle().strokeBorder(Color.accentColor, lineWidth: 2).allowsHitTesting(false)
+                                    }
+                                }
+                        }
                     }
+                    .coordinateSpace(name: "overviewGrid")
                 }
-                .coordinateSpace(name: "overviewGrid")
+                .onChange(of: workspace.selected.id) {
+                    reader.scrollTo(workspace.selected.id)
+                }
             }
             .background(Color.secondary.opacity(0.16))
         }
@@ -144,6 +162,7 @@ private struct OverviewTile<Reorder: Gesture>: View {
         }
         Button(options.sync == true ? "Reset All Charts" : "Reset Chart") { pane.plot.reset() }
         Divider()
+        Button("Add Alert…", systemImage: "bell") { model.alerts.present(symbol, nil, true, from: store) }
         Button("Replace Ticker…") { select(); search = true }
         Button("Remove \(symbol.symbol)", systemImage: "minus.circle", role: .destructive) {
             model.removeTile(pane)
@@ -195,6 +214,7 @@ private struct OverviewTile<Reorder: Gesture>: View {
                           if let pane, let index = model?.current.panes.firstIndex(where: { $0 === pane }) { model?.focus(index) }
                       }, overview: options, timeline: options.sync == true ? workspace.timeline : nil,
                       candleEnd: { [weak store] in store?.candleCloseTime(at: $0) ?? $0 },
+                      alerts: model.alertLayer(for: store),
                       drawings: options.showDrawings == true ? model.drawingLayer(symbol, editable: false) : nil)
                     .priceCountdown(store: store, enabled: model.settings.countdown.onAxis)
                 if store.chartBars.displayed.isEmpty {

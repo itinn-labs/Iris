@@ -67,12 +67,13 @@ private func sample(_ stamp: Int, volume: Double = 10) -> Candle {
     #expect(store.series.candles == [previous, early])
 }
 
-@Test @MainActor func zoomingDuringADailyPageFillsTheRequestedWidth() async throws {
+@Test(arguments: [false, true]) @MainActor func zoomingDuringADailyPageFillsTheRequestedWidth(signalOnly: Bool) async throws {
     let suite = UUID().uuidString
     let defaults = try #require(UserDefaults(suiteName: suite))
     defer { defaults.removePersistentDomain(forName: suite) }
     let store = MarketStore(defaults: defaults)
     defer { store.stop() }
+    store.signalOnly = signalOnly
     store.beginConnection()
     store.select(.catalog[0], .day)
     store.receive(BrokerEvent(kind: "ready"))
@@ -82,6 +83,7 @@ private func sample(_ stamp: Int, volume: Double = 10) -> Candle {
     var requests = 0
     store.historySource = HistorySource(key: nil) { boundary in
         requests += 1
+        guard requests <= 4 else { Issue.record("Requested history beyond the required candles"); return [] }
         let quarter = MESRoll(at: boundary.time - 1, daily: true)
         return quarter.slice([sample(quarter.start)])
     }

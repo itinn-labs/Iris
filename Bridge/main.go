@@ -19,23 +19,24 @@ import (
 )
 
 type query struct {
-	Paper     string
-	Portfolio string
-	Slot      int
-	ID        int64
-	Search    string
-	Symbol    string
-	Exchange  string
-	Smart     bool
-	Interval  string
-	Days      int
-	CompareTo int64
-	OlderFor  int64
-	Before    int64
-	Expiry    string
-	Extended  bool
-	Preload   bool
-	Cancel    bool
+	Paper      string
+	Portfolio  string
+	Slot       int
+	ID         int64
+	Search     string
+	Symbol     string
+	Exchange   string
+	Smart      bool
+	Interval   string
+	Days       int
+	CompareTo  int64
+	OlderFor   int64
+	Before     int64
+	Expiry     string
+	Extended   bool
+	Preload    bool
+	QuotesOnly bool
+	Cancel     bool
 }
 
 // European chart requests are directed to the selected venue. Never retry a
@@ -169,7 +170,9 @@ func (f *feed) subscribe(q query) {
 			} else if old.CompareTo != 0 || old.OlderFor != 0 {
 				f.client.CancelHistoricalData(q.ID*10 + snapshot)
 			} else {
-				f.client.CancelHistoricalData(q.ID*10 + history)
+				if !old.QuotesOnly {
+					f.client.CancelHistoricalData(q.ID*10 + history)
+				}
 				f.client.CancelMktData(q.ID*10 + quote)
 			}
 		}
@@ -333,7 +336,9 @@ func (f *feed) start(p *chart) {
 		f.requestBars(p, snapshot)
 		return
 	}
-	f.requestBars(p, history)
+	if !p.QuotesOnly {
+		f.requestBars(p, history)
+	}
 	f.client.ReqMarketDataType(3) // IBKR prefers live if entitled, otherwise allow explicitly marked delayed quotes.
 	f.client.ReqMktData(p.ID*10+quote, p.contract, "", false, false, nil)
 }

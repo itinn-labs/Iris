@@ -81,7 +81,7 @@ final class Broker {
 
     func subscribe(id: Int, instrument: Instrument, interval: Interval, days: Int?,
                    compareTo: Int? = nil, before: Int? = nil, expiry: String? = nil, extended: Bool = false,
-                   smart: Bool = false, preload: Bool = false) throws {
+                   smart: Bool = false, preload: Bool = false, quotesOnly: Bool = false) throws {
         guard !preload || role == .readOnly else { throw CancellationError() }
         struct Request: Encodable {
             let id: Int
@@ -95,10 +95,11 @@ final class Broker {
             let expiry: String?
             let extended: Bool
             let preload: Bool
+            let quotesOnly: Bool
         }
         let query = Request(id: id, symbol: instrument.symbol, exchange: instrument.market?.rawValue, smart: smart,
                             interval: interval.rawValue, days: days,
-                            compareTo: compareTo, before: before, expiry: expiry, extended: extended, preload: preload)
+                            compareTo: compareTo, before: before, expiry: expiry, extended: extended, preload: preload, quotesOnly: quotesOnly)
         try send(query)
     }
 

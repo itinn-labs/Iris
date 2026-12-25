@@ -81,6 +81,17 @@ struct WorkspaceBar: View {
 
     var body: some View {
         HStack(spacing: 10) {
+            Button { model.watchlists.sidebar.toggle() } label: {
+                Image(systemName: "sidebar.left")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(model.watchlists.sidebar ? accent : .secondary)
+                    .iconTarget(30, 26)
+                    .background(model.watchlists.sidebar ? accent.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 6))
+            }
+            .keyboardShortcut("s", modifiers: [.control, .command])
+            .accessibilityLabel("Watchlists")
+            .accessibilityAddTraits(model.watchlists.sidebar ? .isSelected : [])
+            .iconHelp("Show or hide watchlists (⌃⌘S)")
             ScrollViewReader { reader in
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 3) {
@@ -322,6 +333,7 @@ struct ChartTile: View {
                   activate: { [weak model] in model?.focus(index) },
                   timeline: model.current.syncEnabled ? model.current.timeline : nil,
                   candleEnd: { [weak store] in store?.candleCloseTime(at: $0) ?? $0 },
+                  alerts: model.alertLayer(for: store),
                   drawings: model.drawingLayer(store.instrument), account: model.accountOverlay(for: store.instrument),
                   practice: model.practice, paperChart: PaperChart(session: model.paper, store: store))
                 .priceCountdown(store: store, enabled: model.settings.countdown.onAxis)

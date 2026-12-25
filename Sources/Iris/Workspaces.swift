@@ -124,6 +124,14 @@ final class StudioModel {
     private let defaults: UserDefaults
     private let library: PresetLibrary
     let settings: AppSettings
+    private(set) var reviewFeed: MarketStore?
+    private(set) var signalFeeds = [SignalFeedKey: MarketStore]()
+    private(set) var signalStores = [UUID: MarketStore]()
+    @ObservationIgnored private var signalCursors = [UUID: SignalCursor]()
+    @ObservationIgnored private var signalLoop: Task<Void, Never>?
+    let alerts: AlertBook
+    let watchlists: Watchlists
+    private(set) var watchFeeds: [String: MarketStore] = [:]
     let providers: DataProviders
     let marketRefresh = MarketRefresh()
     let drawings: DrawingBook
@@ -204,6 +212,8 @@ final class StudioModel {
         paper.selected = mode == .brokerPaper
         practice = desk
         settings = AppSettings(defaults: defaults)
+        alerts = AlertBook(defaults: defaults)
+        watchlists = Watchlists(defaults: defaults, settings: settings)
         self.providers = providers ?? DataProviders(defaults: defaults)
         drawings = DrawingBook(defaults: defaults)
         let library = PresetLibrary(defaults: defaults)
@@ -235,16 +245,25 @@ final class StudioModel {
             current = workspace
             if defaults.data(forKey: "workspaces") == nil { save() }
         }
+        alerts.changed = { [weak self] added in
+            guard let self else { return }
+            if let added { signalCursors[added.id] = nil }
+            syncWatchFeeds()
+            if let added, !added.metric.usesBars, let feed = alertStore(added.symbol) { checkAlert(feed, at: .now) }
+        }
+        watchlists.changed = { [weak self] in self?.syncWatchFeeds() }
         settings.favoritesChanged = { [weak self] in self?.schedulePreload() }
         self.providers.priceModeChanged = { [weak self] in
-            for pane in self?.current.active ?? [] where pane.store.provider == .marketData {
-                pane.store.resetMidpoint()
+            for store in self?.activeStores ?? [] where store.provider == .marketData {
+                store.resetMidpoint()
             }
+            self?.syncWatchFeeds()
         }
         self.providers.changed = { [weak self] replaced, ticker in
             guard let self else { return }
-            for pane in self.current.active {
-                let store = pane.store
+            self.endReview()
+            self.syncWatchFeeds()
+            for store in self.activeStores {
                 let affected = store.provider == replaced && (ticker == nil || ticker == store.instrument.id)
                 store.refreshProvider(replaced: affected)
             }
@@ -260,6 +279,7 @@ final class StudioModel {
         for pane in current.active where pane.store.series.candles.isEmpty || self.providers.provider(for: pane.store.instrument) != .automatic {
             start(pane)
         }
+        syncWatchFeeds()
     }
 
     @ObservationIgnored private var syncingOverview = false
@@ -282,6 +302,7 @@ final class StudioModel {
 
     private func observe(_ pane: ChartPane) {
         pane.store.providers = providers
+        pane.store.alertTick = { [weak self] store, now in self?.checkAlert(store, at: now) }
         pane.store.demoTick = { [weak self] store, date in
             guard let self, self.store === store, let quote = store.practiceQuote(at: date) else { return }
             for account in self.practice.accounts where account.source == .demo {
@@ -315,6 +336,7 @@ final class StudioModel {
     }
 
     private func save() {
+        syncWatchFeeds()
         guard let index = workspaces.firstIndex(where: { $0 === current }) else { return }
         let state = Saved(selected: index, workspaces: workspaces.map(\.configuration))
         defaults.set(try? JSONEncoder().encode(state), forKey: "workspaces")
@@ -523,14 +545,18 @@ final class StudioModel {
 
     private func start(_ pane: ChartPane) {
         pane.store.isOverview = current.overview != nil && current.panes.contains { $0 === pane }
+        start(pane.store)
+    }
+
+    private func start(_ store: MarketStore) {
         if let broker {
-            pane.store.beginConnection(broker)
-            if ready { pane.store.receive(BrokerEvent(kind: "ready")) }
+            store.beginConnection(broker)
+            if ready { store.receive(BrokerEvent(kind: "ready")) }
         } else if offline {
-            pane.store.beginConnection()
-            pane.store.receive(BrokerEvent(kind: "disconnect"))
+            store.beginConnection()
+            store.receive(BrokerEvent(kind: "disconnect"))
         } else {
-            pane.store.useDemo()
+            store.useDemo()
         }
     }
 
@@ -564,14 +590,14 @@ final class StudioModel {
         offline = false
         let session = Broker()
         broker = session
-        for pane in current.active {
-            let store = pane.store
+        for store in activeStores {
             if store.provider != .automatic && providers.provider(for: store.instrument) == store.provider {
                 store.attachBroker(session)
             } else {
-                start(pane)
+                start(store)
             }
         }
+        syncWatchFeeds()
         do {
             try startBroker(session, port) { [weak self, weak session] message in
                 guard let self, let session, self.broker === session else { return }
@@ -603,6 +629,21 @@ final class StudioModel {
             receivePractice(event, key: pair.key, feed: pair.value)
             return
         }
+        if event.id > 0, let reviewFeed, reviewFeed.requestID == event.id {
+            reviewFeed.receive(event)
+            return
+        }
+        if event.kind == "ready" || event.kind == "disconnect" {
+            reviewFeed?.receive(event)
+            for feed in signalFeeds.values { feed.receive(event) }
+            for feed in watchFeeds.values { feed.receive(event) }
+        } else if event.id > 0, let feed = signalFeeds.values.first(where: { $0.requestID == event.id }) {
+            feed.receive(event)
+            return
+        } else if event.id > 0, let feed = watchFeeds.values.first(where: { $0.requestID == event.id }) {
+            feed.receive(event)
+            return
+        }
         for pane in current.active { pane.store.receive(event) }
         if event.kind == "disconnect" {
             let retry = (host == .gateway || established) && broker != nil
@@ -628,6 +669,7 @@ final class StudioModel {
     func willSleep() {
         guard !sleeping else { return }
         sleeping = true
+        signalCursors.removeAll()
         providers.credits.sleeping = true
         if paper.port != nil { paper.disconnect("Mac went to sleep. Reconnect paper trading manually.") }
         resumeBroker = broker != nil || retryDelay > 0
@@ -635,11 +677,12 @@ final class StudioModel {
         offline = true
         cancelPendingConnection()
         endSession()
-        for pane in current.active { pane.store.receive(BrokerEvent(kind: "disconnect", detail: "Mac asleep")) }
+        for store in activeStores { store.receive(BrokerEvent(kind: "disconnect", detail: "Mac asleep")) }
     }
 
     func didWake() {
         guard sleeping else { return }
+        alerts.expire(at: .now)
         sleeping = false
         providers.credits.sleeping = false
         guard resumeBroker else { return }
@@ -650,17 +693,28 @@ final class StudioModel {
     func disconnect(_ reason: String = "Disconnected") {
         offline = true
         stopPrimary()
-        for pane in current.active { pane.store.receive(BrokerEvent(kind: "disconnect", detail: reason)) }
+        for store in activeStores { store.receive(BrokerEvent(kind: "disconnect", detail: reason)) }
     }
 
     func useDemo() {
         stopPrimary()
         providers.offlineDemo = true
         offline = false
-        for pane in current.active { pane.store.useDemo() }
+        for store in activeStores { store.useDemo() }
+        syncWatchFeeds()
     }
 
     func stop() {
+        endReview()
+        signalLoop?.cancel()
+        signalLoop = nil
+        for feed in signalFeeds.values { feed.stop() }
+        signalFeeds.removeAll()
+        signalStores.removeAll()
+        alerts.changed = nil
+        watchlists.changed = nil
+        for feed in watchFeeds.values { feed.stop() }
+        watchFeeds.removeAll()
         practice.subscriptionsChanged = nil
         settings.favoritesChanged = nil
         for id in Array(practice.runs.keys) { practice.stop(id) }
@@ -691,10 +745,231 @@ final class StudioModel {
         practiceFeeds.removeAll()
         practiceUsers.removeAll()
         portfolio.connect(nil)
-        for pane in current.active where pane.store.provider == .automatic { pane.store.stop() }
+        for store in activeStores where store.provider == .automatic { store.stop() }
         broker?.stop()
         broker = nil
         ready = false
+    }
+}
+
+// Charts, watchlists and alerts share feeds. An enabled alert can keep a
+// listing subscribed after both the sidebar and the quick chart close.
+extension StudioModel {
+    private var activeStores: [MarketStore] {
+        var stores = current.active.map(\.store) + watchFeeds.values + signalFeeds.values
+        if let reviewFeed { stores.append(reviewFeed) }
+        return stores
+    }
+
+    func beginReview(_ hit: AlertHit, item: Instrument) {
+        endReview()
+        guard alertSource(for: item) == hit.rule.source else { return }
+        var studies = Indicators()
+        studies.clear()
+        let setup = hit.rule.signal?.setup(item) ?? ChartSetup(symbol: item.id, interval: hit.interval, indicators: studies)
+        let feed = MarketStore(defaults: defaults, library: library, chart: setup)
+        feed.providers = providers
+        feed.signalOnly = true
+        reviewFeed = feed
+        start(feed)
+    }
+
+    func endReview() {
+        reviewFeed?.stop()
+        reviewFeed = nil
+    }
+
+    private var watchedCharts: [String: MarketStore] {
+        var charts = [String: MarketStore]()
+        for pane in current.active {
+            let candidate = pane.store
+            let id = candidate.instrument.id
+            // Prefer intraday bars for the sparkline. Reuse an existing paid page or CSV at any interval.
+            if !candidate.interval.isIntraday {
+                let provider = providers.provider(for: candidate.instrument)
+                guard provider == .marketData || provider == .csv else { continue }
+            }
+            if let existing = charts[id] {
+                if existing.interval.isIntraday != candidate.interval.isIntraday {
+                    if existing.interval.isIntraday { continue }
+                } else if candidate !== store { continue }
+            }
+            charts[id] = candidate
+        }
+        return charts
+    }
+
+    var watchStores: [MarketStore] {
+        guard watchlists.visible else { return [] }
+        let charts = watchedCharts
+        return watchlists.current.symbols.compactMap { charts[$0] ?? watchFeeds[$0] }
+    }
+
+    func includingWatchlist(_ stores: [MarketStore]) -> [MarketStore] {
+        let active = Set(stores.map(ObjectIdentifier.init))
+        return stores + watchStores.filter { !active.contains(ObjectIdentifier($0)) }
+    }
+
+    private func syncWatchFeeds() {
+        guard watchlists.visible || !watchFeeds.isEmpty || !alerts.rules.isEmpty || !signalStores.isEmpty else { return }
+        defer { syncSignalFeeds() }
+        let charts = watchedCharts
+        var needed = watchlists.visible ? watchlists.items.filter { charts[$0.id] == nil } : []
+        let visible = Set(needed.map(\.id))
+        var ids = visible
+        let active = Set(current.active.map { $0.store.instrument.id })
+        for rule in alerts.rules where rule.enabled && !rule.metric.usesBars && !active.contains(rule.symbol) && !ids.contains(rule.symbol) {
+            guard let item = Instrument.find(rule.symbol, names: settings.symbolNames),
+                  alertSource(for: item) == rule.source else { continue }
+            // The candle monitor already receives the same listing's last trades.
+            if alerts.rules.contains(where: {
+                $0.enabled && $0.metric.usesBars && $0.symbol == rule.symbol && $0.source == rule.source && $0.valid
+            }) { continue }
+            ids.insert(rule.symbol)
+            needed.append(item)
+        }
+        for id in Array(watchFeeds.keys) where !ids.contains(id) {
+            watchFeeds.removeValue(forKey: id)?.stop()
+        }
+        for item in needed {
+            let interval = providers.provider(for: item) == .csv ? providers.imports[item.id]?.interval ?? .fifteen : .fifteen
+            let pricesOnly = !visible.contains(item.id) && providers.provider(for: item) == .marketData
+            let quotesOnly = !visible.contains(item.id) && alertSource(for: item) == .broker
+            if let feed = watchFeeds[item.id], feed.interval == interval, feed.midpointOnly == pricesOnly {
+                if feed.quotesOnly != quotesOnly {
+                    feed.quotesOnly = quotesOnly
+                    start(feed)
+                }
+                continue
+            }
+            watchFeeds[item.id]?.stop()
+            var indicators = Indicators()
+            indicators.clear()
+            let setup = ChartSetup(symbol: item.id, interval: interval, indicators: indicators)
+            let feed = MarketStore(defaults: defaults, library: library, chart: setup)
+            feed.providers = providers
+            feed.isOverview = true
+            feed.midpointOnly = pricesOnly
+            feed.quotesOnly = quotesOnly
+            feed.alertTick = { [weak self] store, now in self?.checkAlert(store, at: now) }
+            watchFeeds[item.id] = feed
+            start(feed)
+        }
+    }
+
+    private func syncSignalFeeds() {
+        guard !signalStores.isEmpty || alerts.rules.contains(where: { $0.enabled && $0.metric.usesBars }) else { return }
+        let charts = current.active.map(\.store) + watchFeeds.values
+        var assigned = [UUID: MarketStore]()
+        var needed = [SignalFeedKey: MarketStore]()
+        for rule in alerts.rules where rule.enabled && rule.metric.usesBars {
+            guard let spec = rule.signal, let item = Instrument.find(rule.symbol, names: settings.symbolNames),
+                  rule.valid, alertSource(for: item) == rule.source else { continue }
+            let key = spec.feedKey(item)
+            if let visible = charts.first(where: { $0.signalKey.covers(key) }) {
+                assigned[rule.id] = visible
+            } else if let feed = needed[key] ?? signalFeeds[key] {
+                assigned[rule.id] = feed
+                needed[key] = feed
+            } else {
+                let feed = MarketStore(defaults: defaults, library: library, chart: spec.setup(item))
+                feed.providers = providers
+                feed.signalOnly = true
+                feed.alertTick = { [weak self] store, now in self?.checkAlert(store, at: now) }
+                feed.isOverview = true
+                assigned[rule.id] = feed
+                needed[key] = feed
+                start(feed)
+            }
+        }
+        for (key, feed) in signalFeeds where needed[key] == nil { feed.stop() }
+        signalFeeds = needed
+        signalStores = assigned
+        signalCursors = signalCursors.filter { assigned[$0.key]?.requestID == $0.value.request }
+        if assigned.isEmpty {
+            signalLoop?.cancel()
+            signalLoop = nil
+        } else if signalLoop == nil {
+            signalLoop = Task { [weak self] in
+                while !Task.isCancelled, self != nil {
+                    await self?.checkSignals(at: .now)
+                    do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                }
+            }
+        }
+    }
+
+    func checkSignals(at now: Date) async {
+        guard !sleeping else { return }
+        for rule in alerts.rules where rule.enabled && rule.metric.usesBars {
+            guard let spec = rule.signal, let feed = signalStores[rule.id],
+                  feed.signalReady(spec, source: rule.source, now: now) else {
+                signalCursors[rule.id] = nil
+                continue
+            }
+            let request = feed.requestID
+            guard let cursor = signalCursors[rule.id], cursor.request == request else {
+                signalCursors[rule.id] = SignalCursor(request: request, through: Int(now.timeIntervalSince1970))
+                continue
+            }
+            guard let input = feed.signalInput(spec, after: cursor.through, now: now) else { continue }
+            signalCursors[rule.id]?.through = input.end
+            let event = await Task.detached(priority: .utility) { spec.result(input) }.value
+            guard !Task.isCancelled, !sleeping, signalStores[rule.id] === feed,
+                  signalCursors[rule.id]?.through == input.end, request == feed.requestID,
+                  feed.signalReady(spec, source: rule.source, now: now), let event else { continue }
+            alerts.recordSignal(rule, input: input, event: event, now: now)
+        }
+    }
+
+    func alertSource(for item: Instrument) -> AlertQuote.Source? {
+        switch providers.provider(for: item) {
+        case .csv: nil
+        case .demo: .demo
+        case .automatic: broker == nil && !offline ? .demo : .broker
+        case .marketData: providers.hasKey && providers.refresh.hybrid ? .midpoint : nil
+        }
+    }
+
+    func alertStore(_ symbol: String) -> MarketStore? {
+        if let extra = watchFeeds[symbol] { return extra }
+        if store.instrument.id == symbol { return store }
+        if let chart = current.active.first(where: { $0.store.instrument.id == symbol }) { return chart.store }
+        return signalFeeds.values.filter { $0.instrument.id == symbol }.min { $0.requestID < $1.requestID }
+    }
+
+    var alertPrices: [MarketStore] {
+        let ids = Set(alerts.rules.filter { $0.enabled && $0.source == .midpoint }.map(\.symbol))
+        return ids.compactMap { alertStore($0) }.filter { $0.provider == .marketData }
+    }
+
+    private func checkAlert(_ feed: MarketStore, at now: Date) {
+        guard !sleeping, !alerts.rules.isEmpty, alertStore(feed.instrument.id) === feed,
+              let quote = feed.alertQuote(at: now) else { return }
+        alerts.observe(quote, for: feed.instrument, now: now, chart: feed)
+    }
+
+    func chooseWatchItem(_ item: Instrument) {
+        if current.overview != nil {
+            if let index = current.panes.firstIndex(where: { $0.store.instrument.id == item.id }) {
+                focus(index)
+            } else {
+                addTickers([item])
+                focus(current.panes.count - 1)
+            }
+        } else {
+            store.select(item, store.interval)
+        }
+    }
+
+    func overviewFromWatchlist() {
+        let base = watchlists.current.name
+        var name = base, n = 2
+        while !canName(name, renaming: false) {
+            name = "\(base) \(n)"
+            n += 1
+        }
+        createOverview(name, instruments: watchlists.items)
     }
 }
 

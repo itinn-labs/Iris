@@ -41,7 +41,7 @@ struct Iris {
 }
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemValidation {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDelegate, NSMenuItemValidation {
     let model: StudioModel
     var store: MarketStore { model.store }
     var settings: AppSettings { model.settings }
@@ -50,6 +50,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var refreshLoop: Task<Void, Never>?
     private(set) var studio: NSWindow?
     private var chartWindows: [ObjectIdentifier: NSWindow] = [:]
+    private(set) var reviewWindow: NSWindow?
+    private(set) var alertsWindow: NSWindow?
     private(set) var settingsWindow: NSWindow?
     private(set) var welcomeWindow: NSWindow?
     private var firstLaunch: Bool
@@ -58,6 +60,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     init(defaults: UserDefaults = .standard) {
         firstLaunch = StudioModel.needsWelcome(defaults)
         model = StudioModel(defaults: defaults)
+        super.init()
+        model.alerts.showPanel = { [weak self] item, price, create, origin in
+            self?.showAlerts(for: item, price: price, create: create, origin: origin)
+        }
+        let notifications = model.alerts.notifications
+        model.alerts.openHit = { [weak self] hit in self?.showEvent(hit) }
+        notifications.respond = { [weak self] id, action in
+            self?.model.alerts.respond(to: id, action: action) ?? false
+        }
+        notifications.missingEvent = { [weak self] in self?.openAlerts() }
+        model.alerts.deliver = { [weak notifications] hit in notifications?.post(hit) }
+    }
+
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        model.alerts.notifications.start()
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -73,6 +90,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         if settings.connectAtLaunch { model.connect(host: model.host, port: model.port, openGateway: true) }
         refreshLoop = Task { [weak self] in
             while !Task.isCancelled {
+                self?.model.alerts.expire(at: .now)
                 self?.model.checkConnection(at: .now)
                 await self?.refreshVisibleCharts()
                 try? await Task.sleep(for: .seconds(10))
@@ -97,7 +115,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         } else if popover.isShown || settings.showPrice {
             panes.append(workspace.selected)
         }
-        await model.marketRefresh.run(panes.map(\.store), providers: model.providers, manual: false)
+        let stores = model.includingWatchlist(panes.map(\.store))
+        await model.marketRefresh.run(stores, providers: model.providers, manual: false, alertPrices: model.alertPrices)
     }
 
     func setupQuickChart() {
@@ -107,6 +126,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             button.action = #selector(togglePopover)
         }
         applySettings()
+        popover.delegate = self
         popover.behavior = .transient
         popover.animates = false
         popover.contentViewController = NSHostingController(rootView:
@@ -117,8 +137,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     private func applySettings() {
-        let (appearance, showPrice, showChange, showSymbol) = withObservationTracking {
-            (settings.appearance, settings.showPrice, settings.showChange, settings.showSymbol)
+        let (appearance, showPrice, showChange, showSymbol, unseen) = withObservationTracking {
+            (settings.appearance, settings.showPrice, settings.showChange, settings.showSymbol, model.alerts.unreadCount)
         } onChange: { [weak self] in
             Task { @MainActor in self?.applySettings() }
         }
@@ -126,28 +146,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         priceUpdates?.cancel()
         guard let button = item.button else { return }
         item.length = showPrice ? NSStatusItem.variableLength : NSStatusItem.squareLength
-        button.toolTip = "Iris"
+        let tipBase = unseen == 0 ? "Iris" : "Iris · \(unseen) unread \(unseen == 1 ? "alert" : "alerts")"
+        let badge = NSImage(systemSymbolName: "bell.badge.fill", accessibilityDescription: tipBase)
+        button.toolTip = tipBase
         if showPrice {
-            button.image = nil
+            button.imagePosition = .imageLeading
+            button.image = unseen > 0 ? badge : nil
             button.font = .monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .medium)
             // Recheck freshness even when a feed stops sending ticks.
             priceUpdates = Task { [weak self] in
                 while !Task.isCancelled, let store = self?.store {
                     let dark = button.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
                     let title = store.menuBarTitle(at: Date(), showChange: showChange, showSymbol: showSymbol, dark: dark)
-                    let tip = "Iris · \(store.instrument.symbol) · \(store.listing)"
+                    let tip = "\(tipBase) · \(store.instrument.symbol) · \(store.listing)"
                     if !button.attributedTitle.isEqual(to: title) || button.toolTip != tip {
                         button.attributedTitle = title
                         button.toolTip = tip
-                        button.setAccessibilityLabel("\(showSymbol ? "Iris" : tip), \(title.string)")
+                        button.setAccessibilityLabel("\(showSymbol ? tipBase : tip), \(title.string)")
                     }
                     try? await Task.sleep(for: .seconds(1))
                 }
             }
         } else {
             button.title = ""
-            button.image = NSImage(systemSymbolName: "chart.bar.xaxis", accessibilityDescription: "Iris")
-            button.setAccessibilityLabel("Iris")
+            button.imagePosition = .imageOnly
+            button.image = unseen > 0 ? badge : NSImage(systemSymbolName: "chart.bar.xaxis", accessibilityDescription: "Iris")
+            button.setAccessibilityLabel(tipBase)
         }
     }
 
@@ -200,6 +224,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         AppUpdates.shared.check()
     }
 
+    private func showEvent(_ hit: AlertHit) {
+        guard let item = Instrument.find(hit.rule.symbol, names: settings.symbolNames) else { return }
+        popover.performClose(nil)
+        let window = reviewWindow ?? NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 550),
+            styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
+        window.title = "Iris · \(item.id) · \(hit.interval.rawValue) · Alert history"
+        window.isReleasedWhenClosed = false
+        window.delegate = self
+        window.acceptsMouseMovedEvents = true
+        window.minSize = NSSize(width: 580, height: 380)
+        model.endReview()
+        window.contentView = NSHostingView(rootView: AlertReview(model: model, hit: hit, item: item))
+        if reviewWindow == nil { window.center() }
+        reviewWindow = window
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate()
+    }
+
+    @objc func openAlerts() {
+        showAlerts(for: store.instrument)
+    }
+
+    private func showAlerts(for item: Instrument, price: Double? = nil, create: Bool = false, origin: MarketStore? = nil) {
+        let panel = AlertPanel(model: model, item: item, price: price, create: create, origin: origin)
+        popover.performClose(nil)
+        model.alerts.notifications.refresh()
+        let window = alertsWindow ?? NSWindow(contentRect: NSRect(x: 0, y: 0, width: 458, height: 456),
+                                             styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        window.title = "Iris Alerts"
+        window.delegate = self
+        window.contentView = NSHostingView(rootView: panel)
+        window.isReleasedWhenClosed = false
+        if alertsWindow == nil { window.center() }
+        alertsWindow = window
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate()
+    }
+
     @objc func openSettings() {
         welcomeWindow?.close()
         popover.performClose(nil)
@@ -216,6 +278,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
         settingsWindow?.makeKeyAndOrderFront(nil)
         NSApp.activate()
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        model.watchlists.quickOpen = false
     }
 
     @objc func togglePopover() {
@@ -244,6 +310,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             model.windowsChanged = { [weak self] in self?.syncChartWindows() }
             syncChartWindows()
         }
+        model.watchlists.studioVisible = true
         studio?.makeKeyAndOrderFront(nil)
         NSApp.activate()
     }
@@ -306,7 +373,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         model.positionWindow(pane, frame: window.frameDescriptor)
     }
 
+    func applicationDidHide(_ notification: Notification) {
+        model.watchlists.studioVisible = false
+    }
+
+    func applicationDidUnhide(_ notification: Notification) {
+        model.watchlists.studioVisible = studio?.isVisible == true && studio?.isMiniaturized == false
+    }
+
+    func windowDidMiniaturize(_ notification: Notification) {
+        if notification.object as? NSWindow === studio { model.watchlists.studioVisible = false }
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        if notification.object as? NSWindow === studio { model.watchlists.studioVisible = true }
+    }
+
     func windowWillClose(_ notification: Notification) {
+        if notification.object as? NSWindow === studio { model.watchlists.studioVisible = false }
+        if let reviewWindow, notification.object as? NSWindow === reviewWindow {
+            reviewWindow.contentView = nil
+            self.reviewWindow = nil
+            model.endReview()
+            return
+        }
+        if let alertsWindow, notification.object as? NSWindow === alertsWindow {
+            self.alertsWindow = nil
+            return
+        }
         if let settingsWindow, notification.object as? NSWindow === settingsWindow {
             // Drop unsaved token text and unfinished import controls when Settings closes.
             settings.page = .general
@@ -382,6 +476,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         app.addItem(withTitle: "Settings…", action: #selector(openSettings), keyEquivalent: ",").target = self
         app.addItem(.separator())
         app.addItem(withTitle: "Show Quick Chart", action: #selector(togglePopover), keyEquivalent: "1").target = self
+        app.addItem(withTitle: "Alerts…", action: #selector(openAlerts), keyEquivalent: "2").target = self
         app.addItem(withTitle: "Open Iris Studio", action: #selector(openStudio), keyEquivalent: "o").target = self
         app.addItem(.separator())
         app.addItem(withTitle: "Hide Iris", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")

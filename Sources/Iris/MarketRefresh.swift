@@ -92,16 +92,21 @@ final class MarketRefresh {
     private(set) var lastSuccess: Date?
     private var retryAfter: Date?
 
-    func run(_ stores: [MarketStore], providers: DataProviders, manual: Bool, now: Date = .now) async {
+    func run(_ stores: [MarketStore], providers: DataProviders, manual: Bool, now: Date = .now, alertPrices: [MarketStore] = []) async {
         guard !busy, !providers.credits.sleeping, manual || (retryAfter ?? .distantPast) <= now else { return }
         let options = providers.refresh
-        let targets = stores.filter { $0.provider == .marketData }
+        let charts = stores.filter { $0.provider == .marketData }
+        let visible = Set(charts.map(ObjectIdentifier.init))
+        // The midpoint feed is only considered live during the US regular session.
+        // Never spend background alert credits on snapshots we would discard.
+        let extra = USRefreshSession.regular(at: now) ? alertPrices : []
+        let targets = charts + extra.filter { $0.provider == .marketData && !visible.contains(ObjectIdentifier($0)) }
         guard !targets.isEmpty else { return }
         guard providers.hasKey else {
             if manual { message = "Add your MarketData.app token in Settings." }
             return
         }
-        let candles = targets.filter {
+        let candles = charts.filter {
             $0.canRefreshCandles && (manual || ($0.candleChecked == nil && options.candles != .off) ||
                 options.candles.due(since: $0.candleChecked, at: now, extended: options.extended))
         }
@@ -138,7 +143,7 @@ final class MarketRefresh {
                     if api === providers.api && options == providers.refresh {
                         for (store, id) in selections where store.requestID == id && symbols.contains(store.instrument.marketSymbol) {
                             store.priceChecked = now
-                            store.receiveMidpoint(prices[store.instrument.marketSymbol])
+                            store.receiveMidpoint(prices[store.instrument.marketSymbol], now: now)
                         }
                         if prices.count < symbols.count { errors.append("Missing \(symbols.count - prices.count) midpoint prices.") }
                     }

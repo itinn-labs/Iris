@@ -34,6 +34,7 @@ Click the menu bar icon to check the latest chart. Click outside to dismiss. Ope
 |---|---|
 | Find an instrument | Click the ticker or press ⌘F. Type a company name, fund name or symbol. Use ↑ and ↓ to choose a result, then Return. |
 | Favorite a ticker | Click the star beside a search result. Starred tickers appear first in Studio and the quick chart, with separate favorites for each listing. Click again to remove a favorite. |
+| Manage [alerts](#alerts) | Click the bell in Studio or a watchlist, press ⌘2, or choose **… → Alerts** in the quick chart. |
 | New workspace | Click **+** beside the tabs or press ⌘T. |
 | Duplicate a tab | Right-click the tab and choose **Duplicate Tab**. |
 | Reorder tabs | Drag a tab onto another tab, or right-click and choose **Move Tab Left** or **Move Tab Right**. |
@@ -84,7 +85,7 @@ For example, to monitor a 16-ticker Stocks board, select **Settings → Market D
 - **Refresh All** appears in the Overview footer when any tile uses MarketData.app. It refreshes the MarketData.app tiles, including hidden tiles in an enlarged grid. It leaves IBKR streams, Demo and imported files alone. Click the credit count to see the estimated cost, reserve and last update. For a single chart, use the data menu’s **Refresh** button.
 - **Candles** defaults to **Daily after close**, once the regular session has ended for 16 minutes. For more frequent updates choose 1, 5, 15, 30, 60 or 120 minutes. **Manual only** stops scheduled requests for that type of data. Chart opens, switches and scrolling can still load data.
 - **Hybrid mode** is off by default. When enabled, prices default to every minute. The [stock prices endpoint](https://www.marketdata.app/docs/api/stocks/prices/) supplies an estimated midpoint, which can differ from the last trade. Iris uses that price and its reference close in the header, menu bar and price label. OHLC, volume, indicators and strategies continue to use delayed candles. Hover over **MID** for the separate price and candle times. A midpoint can be marked live only during the regular session and within 90 seconds of its timestamp. Older snapshots are marked stale or delayed. Missing prices fall back to candles. [Access and delays](https://www.marketdata.app/docs/account/data-freshness/) depend on the plan and session.
-- **Trading hours** for intraday polling are 09:30–16:00 New York time by default. **Include premarket and after hours** expands this to 04:00–20:00. Iris accounts for weekends, [scheduled US closures through 2028](https://www.nyse.com/markets/hours-calendars/) and early closes. Unscheduled halts may differ. The app checks due times roughly every ten seconds while awake. It targets open charts in the active workspace. A minimized or closed Studio still allows updates for an open chart window, the popover or a displayed menu-bar price. Manual requests work outside the schedule.
+- **Trading hours** for intraday polling are 09:30–16:00 New York time by default. **Include premarket and after hours** expands this to 04:00–20:00. Iris accounts for weekends, [scheduled US closures through 2028](https://www.nyse.com/markets/hours-calendars/) and early closes. Unscheduled halts may differ. The app checks due times roughly every ten seconds while awake. It targets open charts in the active workspace, the visible watchlist and active midpoint alerts. A minimized or closed Studio still allows updates for an open chart window, the popover or a displayed menu-bar price. Manual requests work outside the schedule.
 - **Credit protection** keeps 10 credits in reserve by default. Set the reserve to zero to allow the full balance. The displayed count comes from the last [provider response](https://www.marketdata.app/docs/api/rate-limiting/). **Check balance** requests a new reading. Iris checks the whole refresh cost up front and tracks requests in flight, including older history and strategy downloads. An unknown balance pauses data requests until confirmed. The provider's reset time controls the next window. Other apps sharing your token can spend credits between checks.
 
 Hover over a chart’s status to see when the latest source candle began in your chosen time zone. Hybrid mode shows the midpoint timestamp separately. A successful refresh can still return delayed data.
@@ -194,6 +195,81 @@ For example, mark a high on a 1h MES chart, then switch to 5m. The level stays a
 Drag a line, label or rectangle edge to move it. Drag a selected handle to adjust an endpoint. Drag inside a rectangle to pan the chart. Double-click a drawing or click its name under **Draw** to edit the label, color, stroke, level price, fill or rightward extension where applicable. Right-click for actions including duplicate. The list also lets you hide, lock or delete individual objects. **Hide all drawings** temporarily clears the view across charts. Esc cancels a tool, Delete removes an unlocked selection, and ⌘Z / ⇧⌘Z undo or redo drawing changes.
 
 Iris saves completed drawings locally using time and price. Times in blank space beyond loaded candles are estimates based on the interval. A market break can change their horizontal spacing when more history arrives. MES retains the original price through contract rolls.
+
+### Watchlists
+
+Click the sidebar button to the left of the Studio tabs or press **⌃⌘S**. To start with the tickers you already follow, click **Import Favorites**. This copies the listings once. You can then change either collection independently.
+
+- Use the list name to switch lists or create another. Use **+** to search and add several tickers at once. The **…** menu adds the current ticker, imports favorites or the current Overview, and lets you rename or delete the list.
+- Click a ticker to change the selected chart. Linked charts keep their individual timeframes. In an Overview, a click selects the matching tile or adds a new one. In the menu bar, open the quick chart and click the **list** icon in the footer. Pick a ticker to return to its chart or choose **Manage in Studio**.
+- Drag rows to reorder them. Right-click a row to move or remove it. Click **Price**, **Day %** or **Volume** to cycle through descending, ascending and manual order. Click **Symbol** to return to manual order before dragging. Iris remembers each list’s order and the last list you viewed.
+- **Create Overview** copies the tickers in manual order into an independent workspace. Later edits leave that grid alone. To choose only some tickers, use **Add from watchlist** when creating an Overview or adding tiles, then adjust the selection.
+
+Day % compares the displayed price with the previous close. Volume and the small line chart use the latest trading day’s loaded candles, which may cover only part of the day. A daily candle supplies volume alone. A dash means the value is unavailable. Check the status under each ticker before relying on its price.
+
+Iris reuses active charts where possible. Opening or switching a list can load more tickers and spend MarketData.app credits, even with manual refresh. Visible lists follow your refresh schedule and reserve. Use **… → Refresh MarketData.app** for a manual update. Closing both watchlist views releases subscriptions that no chart or alert needs.
+
+### Alerts
+
+To follow a 2% drop in QQQ, right-click QQQ in a watchlist and choose **Add Alert**. Select **Day % → Down at least**, enter **2**, check the source and click **Create Alert**. The editor shows the corresponding price when the previous close is available. You can also use an Overview tile’s **…** menu.
+
+- **Price** triggers at or above, or at or below, a price in the listing’s currency. Right-click a candle chart or its price axis to start at that level, rounded to the instrument’s tick size.
+- **Day %** uses the percentage move from the previous close. Enter a positive magnitude for either direction. A missing previous close pauses this check.
+- **Once** stops after the first match. A fresh quote that already meets the condition can trigger immediately. **Every crossing** waits for the condition to clear before firing again. A new trading day also resets recurring percentage alerts. MES uses 5 pm Chicago time.
+- A bell marks watchlist rows with enabled alerts. Amber dashed lines show active thresholds on matching charts when Iris can calculate the level. The current price and crosshair take priority over nearby labels.
+
+#### Managing notifications
+
+Press **⌘2** or click the bell. The **All** menu filters rules by **Active**, **Paused**, **Triggered** or **Expired**. Each active rule shows what it is monitoring or why it is waiting. The pencil opens the editor. Choose **No expiry**, tomorrow, 7 days or 30 days. Rearming an expired rule removes its deadline. Edit it to choose another.
+
+| Control | What happens |
+| --- | --- |
+| Pause | Stops monitoring the rule until you rearm it. |
+| Bell on a rule | Snooze notifications for 15 minutes, 1 hour or 4 hours, or mute until resumed. |
+| **All alerts** at the bottom | Apply the same notification controls across Iris. Resuming all leaves any individual mutes in place. |
+| **History** | Review the latest 100 events on this Mac and mark them read. **Clear** removes these events and their delivered notifications while keeping the rules. |
+
+**Snooze and mute keep monitoring.** Matches appear as Silent in History. They produce no new banner or unread badge, and Iris does not resend them later. A one-time alert still finishes on its first match. Repeating alerts keep their normal reset rules. The schedule and notification settings survive a restart.
+
+The menu bar shows a bell badge for unread events, including when you display the price. Hover for the count. In the quick chart, use the bell or **… → Alerts**. Iris asks for notification permission when you create an alert. Recurring banners offer **Snooze 15 minutes** and **Mute this alert**.
+
+macOS can hide banners during screen sharing even when Iris says **Banners allowed**. Open **⌘2 → History** to review matches. **Silent** marks events that Iris snoozed or muted. You can check app permissions under **System Settings → Notifications → Iris**.
+
+#### Reviewing the triggering candle
+
+Click a macOS notification or an event in **History**. A separate chart centers the candle under an amber **Alert** marker. Pan, zoom or use the crosshair, then click **Center candle** to return. Your workspace, linked symbols and timeframes stay in place. A signal confirmed at 10:00 on a 5-minute chart points to the 9:55 candle. A price tick at 10:00 belongs to the new candle.
+
+The review is a snapshot. Iris reuses available candles or requests the event’s history from the same provider. A missing candle is reported as unavailable. Reconnect IBKR if necessary. For MarketData.app, the trigger was a live midpoint and the candles may be delayed. Loading a missing paid page requires a click and respects your credit reserve. Demo events save up to 80 simulated candles locally so they can be reviewed after a restart. Older price events without a recorded timeframe use 5 minutes.
+
+#### Running alerts in the background
+
+You can set several rules on the same ticker. For example, a 16-chart Overview with two percentage rules, a price threshold and a matching EMA alert per chart can monitor 64 rules on the same 16 feeds. A different timeframe or an indicator that needs more history can require an extra feed. Opening **⌘2** shows which rules are waiting for data.
+
+Alerts follow the exact listing and source across workspaces. Removing a ticker from a watchlist leaves its alerts intact. Monitoring continues with Studio closed while Iris runs on an awake Mac. Iris checks the next fresh observation after a gap. It cannot catch moves that reverse between updates, during sleep or while disconnected. Alerts never place orders.
+
+After an update, check **⌘2 → Active** and **History**. Iris keeps rules, snoozes, mutes and the latest 100 events on this Mac. If a price was already above a repeating threshold, reopening Iris at the same price won’t send another notification. The price must first move back below the threshold.
+
+**IBKR** uses fresh last trades. A background price or percentage rule shares an existing stream or requests quotes alone. Quiet, stale, delayed, frozen and unverified quotes cannot trigger alerts. **Demo** triggers only on simulated prices. **MarketData.app** requires hybrid pricing and live regular-session midpoints. Background checks follow the price refresh setting and credit reserve. Each additional alert-only listing can use one credit per price refresh, shared across its rules. Manual-only pricing requires a manual refresh of the listing. Historical candles and CSV files cannot trigger alerts.
+
+#### Indicator and strategy alerts
+
+For a bullish WaveTrend setup on MES, configure WaveTrend on the chart, right-click the chart and choose **Add Alert**. Select **Indicator → WaveTrend setup**, choose **15m** and **Bullish**, then set the minimum number of optional confirmations. Choose **Once** or **Every event**, check the data source and click **Create Alert**.
+
+Iris saves a copy of the inputs, timeframe, session and listing. Changing the chart or overwriting a preset later leaves the alert alone. A watchlist alert starts with a matching chart’s inputs when available, otherwise it uses the selected chart. Use the pencil to review the saved rule.
+
+| Event | When it fires |
+| --- | --- |
+| RSI | Enter or leave the configured overbought or oversold zone. The boundary counts as inside. |
+| Price crosses EMA | The close moves above or below the selected EMA. |
+| EMA crosses EMA | The first EMA crosses the second. Type lengths or use the arrows to pick chart averages. |
+| Price crosses VWAP | The close crosses the chart’s volume-weighted average within a single reset period. |
+| Hull reversal | The Hull average changes from falling to rising, or vice versa. |
+| WaveTrend cross | The fast and signal lines cross, including crosses outside the setup zones. |
+| WaveTrend setup | A cross passes the threshold and all required filters. Strength counts the optional checks that pass out of those available. A minimum of zero accepts any qualifying setup. |
+
+**Strategy** follows the selected Hull or WaveTrend simulation for MES and US listings. Select a chart configuration or saved preset, then choose the timeframe and indicator session. The preset still controls trading hours. **Entry signal** means the simulation is ready to enter on the next open. **Invalidation** means an opposite Hull turn or qualifying WaveTrend exit signal while a simulated position is open. An opposite Hull turn can invalidate a setup even when Hull exits are off. **Simulated exit** reports the exit reason and fill price after the candle closes. Long and Short refer to the position side. These alerts never submit orders or change a Paper account.
+
+Both types check new candle closes while Iris is running and the Mac is awake. Historical bars warm up the calculations. Starting, waking or reconnecting skips earlier signals. Iris shares compatible feeds and keeps a separate subscription when a saved timeframe or its history needs differ. **IBKR** requires fresh streaming bars and trades. **Demo** uses simulated candles. MarketData.app snapshots and CSV imports cannot trigger candle alerts. History shows the close price, time and source.
 
 ### Overview
 

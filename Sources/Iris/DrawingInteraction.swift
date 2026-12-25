@@ -203,7 +203,7 @@ final class DrawingInteraction {
         focus()
         let menu = NSMenu()
         func add(_ title: String, _ action: @escaping () -> Void) {
-            menu.addItem(DrawingAction(title, action))
+            menu.addItem(ChartMenuAction(title, action))
         }
         add("Edit…") { [weak self] in self?.editor = item }
         add("Duplicate") { [weak self] in
@@ -240,7 +240,7 @@ final class DrawingInteraction {
     }
 }
 
-private final class DrawingAction: NSMenuItem {
+final class ChartMenuAction: NSMenuItem {
     private let run: () -> Void
     init(_ title: String, _ run: @escaping () -> Void) {
         self.run = run

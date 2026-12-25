@@ -231,6 +231,20 @@ func testSocket(t *testing.T, mode factory) (net.Conn, func(int64, proto.Message
 	return iris, request, send, expect, done, start.GetClientId()
 }
 
+func TestAlertRequestsOnlyStreamingQuotes(t *testing.T) {
+	iris, request, _, expect, _, _ := testSocket(t, nil)
+	fmt.Fprintln(iris, `{"id":7,"symbol":"SPY","interval":"15m","quotesOnly":true}`)
+	expect("contract")
+	request(ib.REQ_MARKET_DATA_TYPE, nil)
+	stream := &pb.MarketDataRequest{}
+	request(ib.REQ_MKT_DATA, stream)
+	if stream.GetSnapshot() || stream.GetContract().GetSymbol() != "SPY" {
+		t.Fatal(stream)
+	}
+	fmt.Fprintln(iris, `{"id":7,"cancel":true}`)
+	request(ib.CANCEL_MKT_DATA, nil)
+}
+
 func TestPreloadUsesOnlyHistoryAndCanFillAGap(t *testing.T) {
 	iris, request, send, expect, _, _ := testSocket(t, nil)
 	fmt.Fprintln(iris, `{"id":1,"symbol":"SPY","interval":"1m","days":2,"preload":true}`)

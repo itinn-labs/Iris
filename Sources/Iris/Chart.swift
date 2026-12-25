@@ -93,6 +93,8 @@ struct Chart: NSViewRepresentable {
     var overview: OverviewOptions? = nil
     var timeline: OverviewTimeline? = nil
     var candleEnd: ((Int) -> Int)? = nil
+    var alerts: AlertLayer? = nil
+    var alertCandle: Int? = nil
     var drawings: DrawingLayer? = nil
     var account = AccountOverlay()
     var practice: IrisPaper?
@@ -148,10 +150,12 @@ struct Chart: NSViewRepresentable {
         view.paperChart = paperChart
         view.countdown = countdown
         view.account = account
+        view.alerts = alerts
         view.drawing.attach(to: plot, layer: drawings)
         view.configure(sessions.displayed, price: price, instrument: instrument, interval: interval,
                        compact: compact, dark: scheme == .dark, indicators: indicators, simulation: simulation,
                        timeZone: timeZone, sessions: sessions, overview: overview, wavePending: wavePending, waveClose: waveClose)
+        view.alertCandle = alertCandle
         view.candleEnd = candleEnd
         view.link(timeline)
         let selection = $inspected
@@ -192,6 +196,9 @@ final class CandlePlot: NSView {
     override var isOpaque: Bool { true }
 
     let drawing = DrawingInteraction()
+    var alerts: AlertLayer? {
+        didSet { if alerts?.levels != oldValue?.levels { needsDisplay = true } }
+    }
     weak var practice: IrisPaper?
     var paperChart: PaperChart?
     var account = AccountOverlay() {
@@ -326,7 +333,14 @@ final class CandlePlot: NSView {
         pane == .wave ? (y - waveTop) / waveHeight : (y - rsiTop) / rsiHeight
     }
 
-    private var offset: CGFloat { port.limited(width: latestX - port.spacing / 2, count: data.count) }
+    private var offset: CGFloat {
+        if alertCandle != nil {
+            // Even the first and last candles of a short event snapshot can be centered.
+            let newest = (right / 2 - latestX) / port.spacing
+            return min(max(newest, port.offset), newest + CGFloat(max(0, data.count - 1)))
+        }
+        return port.limited(width: latestX - port.spacing / 2, count: data.count)
+    }
     private func columnX(_ slot: CGFloat) -> CGFloat {
         latestX + (slot - CGFloat(data.count - 1) + offset) * port.spacing
     }
@@ -810,7 +824,18 @@ final class CandlePlot: NSView {
 
     override func menu(for event: NSEvent) -> NSMenu? {
         activate?()
-        return drawing.menu(at: convert(event.locationInWindow, from: nil))
+        let point = convert(event.locationInWindow, from: nil)
+        let existing = drawing.menu(at: point)
+        guard let alerts, let scale = drawing.scale, scale.instrument.id == instrument.id,
+              scale.area.contains(point) || priceAxis.contains(point) else { return existing }
+        let menu = existing ?? NSMenu()
+        if existing != nil { menu.addItem(.separator()) }
+        let threshold = scale.anchor(point, snap: false).price
+        if threshold > 0 {
+            menu.addItem(ChartMenuAction("Add Alert at \(priceText(threshold))…") { alerts.present(threshold) })
+        }
+        menu.addItem(ChartMenuAction("Manage Alerts…") { alerts.present(nil) })
+        return menu
     }
 
     override func keyDown(with event: NSEvent) {
@@ -965,6 +990,21 @@ final class CandlePlot: NSView {
         hover(nil)
     }
 
+    var alertCandle: Int? {
+        didSet {
+            if oldValue != alertCandle {
+                centerAlert = alertCandle != nil
+                needsDisplay = true
+            }
+        }
+    }
+    private var centerAlert = false
+
+    func revealAlert() {
+        centerAlert = true
+        hover(nil)
+    }
+
     func revealAccountTrade(_ fill: BrokerFill?) {
         pendingFill = fill
         guard let fill, let i = fill.index(in: data, instrument: instrument, interval: interval) else {
@@ -1100,6 +1140,12 @@ final class CandlePlot: NSView {
             return
         }
         if let overview { port.spacing = right / (port.tileBars ?? CGFloat(overview.bars)) }
+        if centerAlert, let alertCandle, let i = data.firstIndex(where: { $0.time == alertCandle }) {
+            centerAlert = false
+            port.fitPrice()
+            port.offset = CGFloat(data.count - 1 - i) - (latestX - right / 2) / port.spacing
+            port.offset = offset
+        }
         let first = index(0), last = index(right)
         let indices = first...last
         let levels = visibleLevels(indices)
@@ -1150,10 +1196,35 @@ final class CandlePlot: NSView {
             cg.setFillColor(entryColor.withAlphaComponent(dark ? 0.13 : 0.08).cgColor)
             cg.fill(CGRect(x: left, y: priceTop, width: end - left, height: height))
         }
+        if let alertCandle, let i = indices.first(where: { data[$0].time == alertCandle }) {
+            let tint = Ink.color(dark ? 0xf6b957 : 0xaf6000)
+            let width = max(6, port.spacing)
+            cg.setFillColor(tint.withAlphaComponent(0.18).cgColor)
+            cg.fill(CGRect(x: x(i) - width / 2, y: priceTop, width: width, height: height))
+            line(CGPoint(x: x(i), y: priceTop), CGPoint(x: x(i), y: priceBottom), tint, dashed: true)
+            let tagY = y(data[i].high) < priceTop + 28 ? priceBottom - 14 : priceTop + 14
+            text("Alert", center: CGPoint(x: max(23, min(right - 23, x(i))), y: tagY), fill: Ink.color(0xa85904))
+        }
+        // Keep the current price, countdown and crosshair ahead of alert labels.
+        var alertLabels = [CGFloat]()
+        for threshold in alerts?.levels ?? [] {
+            let pos = y(threshold)
+            guard pos >= priceTop, pos <= priceBottom else { continue }
+            let tint = Ink.color(dark ? 0xf6b957 : 0xaf6000)
+            line(CGPoint(x: 0, y: pos), CGPoint(x: right, y: pos), tint.withAlphaComponent(0.78), dashed: true)
+            guard pos >= priceTop + 11, pos <= priceBottom - 11,
+                  !showBadge || pos < badgeY - 23 || pos > badgeY + extra + 23,
+                  cursorY.map({ abs(pos - $0) > 22 }) ?? true,
+                  !alertLabels.contains(where: { abs($0 - pos) < 22 }) else { continue }
+            alertLabels.append(pos)
+            text(priceText(threshold), center: CGPoint(x: axis, y: pos), fill: Ink.color(0xa85904),
+                 width: bounds.width - right - 5)
+        }
         let step = gridStep(range / max(2, height / (overview != nil ? 24 : compact ? 44 : 54)))
         for value in stride(from: floor(top / step) * step, through: top - range, by: -step) {
             let pos = y(value)
-            if pos < priceTop + 9 || pos > priceTop + height - 8 { continue }
+            if pos < priceTop + 9 || pos > priceTop + height - 8 ||
+                alertLabels.contains(where: { abs(pos - $0) < 19 }) { continue }
             line(CGPoint(x: 0, y: pos), CGPoint(x: right, y: pos), grid)
             if (!showBadge || pos < badgeY - 20 || pos > badgeY + extra + 20) && (cursorY.map { abs(pos - $0) > 18 } ?? true) {
                 text(priceText(value), center: CGPoint(x: axis, y: pos))

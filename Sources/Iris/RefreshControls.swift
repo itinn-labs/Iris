@@ -42,6 +42,7 @@ struct MarketRefreshSettings: View {
     @Bindable var providers: DataProviders
     let refresh: MarketRefresh
     let symbols: Int
+    let alertPrices: Int
 
     var body: some View {
         Section("MarketData.app refresh") {
@@ -61,14 +62,17 @@ struct MarketRefreshSettings: View {
                     .foregroundStyle(.secondary).font(.callout)
             }
             Toggle("Include premarket and after hours", isOn: $providers.refresh.extended)
-            if symbols > 0 {
-                let estimate = providers.refresh.estimatedCredits(symbols: symbols)
+            if symbols + alertPrices > 0 {
+                let options = providers.refresh
+                let estimate = options.estimatedCredits(symbols: symbols)
+                    + (options.hybrid ? alertPrices * options.prices.updatesPerSession(extended: false) : 0)
+                let count = symbols + alertPrices
                 let budget = providers.credits.window
-                Text("Estimated session cost for \(symbols) \(symbols == 1 ? "ticker" : "tickers") · \(estimate) credits, plus initial loads and manual requests.")
+                Text("Estimated session cost for \(count) \(count == 1 ? "ticker" : "tickers") · \(estimate) credits, plus initial loads and manual requests.")
                     .font(.callout)
                     .foregroundStyle(estimate + providers.refresh.reserve > (budget?.limit ?? Int.max) ? Color.orange : .secondary)
             }
-            Text("Iris polls open charts in the active workspace and the menu-bar ticker during US trading hours. Daily refresh runs after the close. Refresh All checks every MarketData.app tile, even outside trading hours.")
+            Text("Iris polls open charts, visible watchlists, active midpoint alerts and the menu-bar ticker during US trading hours. Daily refresh runs after the close. Refresh All checks every MarketData.app tile, even outside trading hours.")
                 .foregroundStyle(.secondary).font(.callout)
             Text("Allow one credit per ticker for each candle or price update. Iris pauses requests that would use the reserve. Set it to zero to use the full balance.")
                 .foregroundStyle(.secondary).font(.callout)

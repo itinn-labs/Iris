@@ -158,7 +158,7 @@ final class MarketStore {
     @ObservationIgnored var historySource: HistorySource? {
         didSet {
             previewTask?.cancel()
-            if let key = historySource?.key, !practiceFeed, !preload, !historyReceived, series.candles.isEmpty {
+            if let key = historySource?.key, !practiceFeed, !preload, !signalOnly, !historyReceived, series.candles.isEmpty {
                 preview(key)
             }
         }
@@ -190,9 +190,10 @@ final class MarketStore {
         provider == .marketData && !refreshingCandles && historyStatus != "Waiting" && !paging.busy
     }
 
-    func receiveMidpoint(_ value: MarketMidpoint?) {
+    func receiveMidpoint(_ value: MarketMidpoint?, now: Date = .now) {
         if let value, let previous = latestMidpoint, value.updated < previous.updated { return }
         latestMidpoint = value
+        if value != nil { alertTick?(self, now) }
     }
 
     func resetMidpoint() {
@@ -276,6 +277,10 @@ final class MarketStore {
     @ObservationIgnored var practiceFeed = false
     @ObservationIgnored var preload = false
     var awaitingHistory: Bool { source == .connected && (paging.busy || (!historyReceived && historyStatus == "Waiting")) }
+    @ObservationIgnored var signalOnly = false
+    @ObservationIgnored var quotesOnly = false
+    @ObservationIgnored var midpointOnly = false
+    @ObservationIgnored var alertTick: ((MarketStore, Date) -> Void)?
     @ObservationIgnored var demoTick: ((MarketStore, Date) -> Void)?
 
     func practiceQuote(at now: Date) -> PracticeQuote? {
@@ -300,13 +305,43 @@ final class MarketStore {
             !connectionStale(at: now) && now.timeIntervalSince(lastBarUpdate ?? requested) <= Self.freshness
     }
 
+    var signalKey: SignalFeedKey { SignalFeedKey(instrument, builder: builder) }
+
+    func signalReady(_ signal: SignalAlert, source expected: AlertQuote.Source, now: Date) -> Bool {
+        guard expected != .midpoint, alertQuote(at: now)?.source == expected,
+              let lastBarUpdate, (-5...Self.freshness).contains(now.timeIntervalSince(lastBarUpdate)),
+              source == .demo || hasFreshHistory(at: now) else { return false }
+        return !(signal.kind.wave || signal.kind.strategy && signal.strategy.indicators.wave != nil) || !wavePending
+    }
+
+    // Only the most recent completed candle can trigger. Never infer a close
+    // from a quote, a partial component aggregate or an old historical page.
+    func signalInput(_ signal: SignalAlert, after: Int, now: Date) -> SignalInput? {
+        let bars = series.candles
+        let clock = Int(now.timeIntervalSince1970)
+        for i in bars.indices.reversed().prefix(2) {
+            let bar = bars[i]
+            let end = builder.closeTime(for: bar.time, hours: signal.hours, demo: source == .demo)
+            guard end <= clock else { continue }
+            guard end > after, clock - end <= Int(Self.freshness), (bar.coveredUntil ?? end) >= end else { return nil }
+            if i == bars.count - 1 {
+                // At a scheduled break there might be no subsequent opening tick.
+                guard clock >= end + 2, let lastBarUpdate, lastBarUpdate.timeIntervalSince1970 >= Double(end - 8) else { return nil }
+            }
+            let raw = signal.kind.strategy && signal.strategy.indicators.wave != nil ?
+                Array(sourceBars.prefix { $0.time < end }) : []
+            return SignalInput(item: instrument, bars: Array(bars[...i]), components: raw, source: builder.source, end: end)
+        }
+        return nil
+    }
+
     var forwardBars: [Candle]? {
         guard source == .demo || (lastBarUpdate != nil && hasFreshHistory(at: .now)) else { return nil }
         return series.candles
     }
 
     private func replay() {
-        if practiceFeed || preload { return }
+        if practiceFeed || preload || signalOnly { return }
         chartBars = SessionBars(series.candles, instrument: instrument, interval: interval, hours: chartHours)
         guard simulateHull, !showingCache, !wavePending, HullSimulation.supports(instrument, interval), !series.candles.isEmpty,
               builder.waveReplay || builder.splitSession || 30 % interval.minutes == 0 else {
@@ -483,6 +518,7 @@ final class MarketStore {
         historyStatus = "Waiting"
         // A linked tile hidden by a smaller layout starts its feed when shown again.
         guard active else { return }
+        if midpointOnly && provider == .marketData { return }
         if let historicalFeed {
             loadHistory(historicalFeed, refresh: refresh)
         } else if source == .demo {
@@ -502,12 +538,14 @@ final class MarketStore {
                     if let bar = self.builder.put(demo.tick(at: now, last: last)) { self.series.put(bar) }
                     self.lastBarUpdate = now
                     self.demoTick?(self, now)
+                    self.alertTick?(self, now)
                 }
             }
         } else if let broker {
-            // Preview the selected listing while the socket is still connecting.
-            historySource = broker.historySource(parent: requestID, instrument: instrument, contract: instrument.symbol,
-                                                 interval: builder.source, smart: smartFallback, cache: historyCache)
+            if !quotesOnly {
+                historySource = broker.historySource(parent: requestID, instrument: instrument, contract: instrument.symbol,
+                                                     interval: builder.source, smart: smartFallback, cache: historyCache)
+            }
             if source == .connected { subscribe() }
         }
     }
@@ -649,7 +687,7 @@ final class MarketStore {
             }
             let days = overlap ?? (builder.waveReplay && !practiceFeed ? nil : builder.days)
             try broker.subscribe(id: requestID, instrument: instrument, interval: builder.source, days: days,
-                                 expiry: lead.map { String($0.expiry) }, smart: smartFallback, preload: preload)
+                                 expiry: lead.map { String($0.expiry) }, smart: smartFallback, preload: preload, quotesOnly: quotesOnly)
         } catch {
             disconnected(nil)
         }
@@ -671,10 +709,17 @@ final class MarketStore {
         guard source == .connected else { return }
         if event.id == comparison.pageID { comparison.receive(event); return }
         guard event.id == requestID else { return }
+        defer {
+            switch event.kind {
+            case "type", "previous", "tradeTime", "last": alertTick?(self, now)
+            default: break
+            }
+        }
         switch event.kind {
         case "contract":
             let next = event.detail ?? ""
             if comparison.result != nil && comparison.contract != next { comparison.cancel() }
+            if quotesOnly { contract = next; return }
             let differentListing = contract.isEmpty && !instrument.isFuture && !next.isEmpty && next != instrument.symbol
             if differentListing || (!contract.isEmpty && contract != next) {
                 showingCache = false
@@ -709,7 +754,7 @@ final class MarketStore {
             // Replace the thin pre-roll tail of the live contract with the previous leads.
             if let lead, let first = raw.first, first.time < lead.start {
                 loadOlder(through: first.time, minimumBars: interval == .month ? 24 : 0)
-            } else if wavePending || (!practiceFeed && !preload && (chartBars.displayed.isEmpty || interval == .week || interval == .month)) {
+            } else if wavePending || (!practiceFeed && !preload && !signalOnly && (chartBars.displayed.isEmpty || interval == .week || interval == .month)) {
                 loadOlder()
             }
         case "bar":
@@ -851,8 +896,8 @@ final class MarketStore {
                     return
                 }
                 guard let oldest = bars.first, !reload else { return }
-                let needsQuarter = self.continuousMES && self.builder.source.minutes >= 30 &&
-                    self.chartBars.displayed.count < self.requestedBars
+                let available = self.signalOnly ? self.series.candles.count : self.chartBars.displayed.count
+                let needsQuarter = self.continuousMES && self.builder.source.minutes >= 30 && available < self.requestedBars
                 if needsQuarter || oldest.time > (through ?? oldest.time) {
                     self.loadOlder(through: through, minimumBars: self.requestedBars)
                 }
@@ -939,6 +984,28 @@ final class MarketStore {
         case "Streaming": return "Trades are updating. IBKR hasn’t confirmed the feed type."
         default: return nil
         }
+    }
+
+    // A cached candle or a delayed snapshot may still be useful on the chart.
+    // Only confirmed, fresh observations can trigger an alert.
+    func alertQuote(at now: Date) -> AlertQuote? {
+        switch source {
+        case .connected:
+            guard let lastPrice, let tradeTime, ["Live", "Streaming"].contains(quotes(at: now)) else { return nil }
+            return AlertQuote(source: .broker, price: lastPrice, previous: previousClose, time: tradeTime)
+        case .historical:
+            guard let midpoint, midpoint.status(at: now) == "Live mid" else { return nil }
+            return AlertQuote(source: .midpoint, price: midpoint.price, previous: midpoint.previousClose, time: midpoint.updated)
+        case .demo:
+            guard let price, let lastBarUpdate else { return nil }
+            return AlertQuote(source: .demo, price: price, previous: previousClose, time: lastBarUpdate)
+        default: return nil
+        }
+    }
+
+    func watchQuote(at now: Date) -> WatchQuote {
+        WatchQuote(instrument: instrument, price: price, previous: previousClose, bars: sourceBars,
+                   interval: builder.source, status: status(at: now))
     }
 
     func menuBarQuote(at now: Date) -> (price: Double?, status: String?) {

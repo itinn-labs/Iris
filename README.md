@@ -9,6 +9,8 @@ Check a ticker in the macOS menu bar, then open Iris Studio for a closer look. I
 ## What you can do
 
 - Check price, daily change, candle countdown and market data freshness from the menu bar.
+- Organize tickers into [watchlists](GUIDE.md#watchlists), switch charts from the Studio sidebar or menu bar, and open a whole list in Overview.
+- Set [price, daily change, indicator and simulated strategy alerts](GUIDE.md#alerts) from a chart or watchlist. [Manage notifications](GUIDE.md#managing-notifications), snooze alerts or open the triggering candle.
 - Compare up to 16 tickers in [Overview](GUIDE.md#overview). Sync zoom, time and crosshairs, or link individual charts by symbol.
 - Inspect candlesticks, volume and indicators. Save presets and [draw on a chart](GUIDE.md#drawings-and-measurements).
 - Test Hull and WaveTrend [strategies](GUIDE.md#strategies) on historical candles, or run local forward tests in [Iris Paper](GUIDE.md#iris-paper).
