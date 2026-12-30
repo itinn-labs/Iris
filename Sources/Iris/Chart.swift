@@ -193,14 +193,44 @@ enum Ink {
     }
 }
 
+struct ChartAlertHandle {
+    let line: AlertLayer.Line
+    let y: CGFloat
+    let bell: CGRect
+}
+
+private struct AlertDrag {
+    let handle: ChartAlertHandle
+    let scale: DrawingScale
+    let start: CGPoint
+    var point: CGPoint
+
+    var moved: Bool { abs(point.y - start.y) >= 2 }
+    var preview: AlertLayer.Line? {
+        guard moved else { return handle.line }
+        let p = CGPoint(x: point.x, y: handle.y + point.y - start.y)
+        return handle.line.moved(to: scale.anchor(p, snap: false).price)
+    }
+}
+
 final class CandlePlot: NSView {
     override var isFlipped: Bool { true }
     override var isOpaque: Bool { true }
 
     let drawing = DrawingInteraction()
     var alerts: AlertLayer? {
-        didSet { if alerts?.levels != oldValue?.levels { needsDisplay = true } }
+        didSet {
+            guard alerts?.lines != oldValue?.lines else { return }
+            if let alertDrag, alerts?.lines.contains(alertDrag.handle.line) != true { self.alertDrag = nil }
+            alertHandles.removeAll()
+            needsDisplay = true
+        }
     }
+    private(set) var alertHandles = [ChartAlertHandle]()
+    private var alertDrag: AlertDrag?
+    private var hoveredAlert: UUID?
+    private var hoveredOrder: ChartOrderLevel?
+    private var tradeLabels = [ChartTradeLabel]()
     weak var practice: IrisPaper?
     var limitOrder: ((_ price: Double, _ buy: Bool) -> Void)?
     var limitField: Binding<String>? {
@@ -225,11 +255,11 @@ final class CandlePlot: NSView {
 
     var drawingCompact: Bool { compact }
     var canChooseDrawing: Bool {
-        drawing.editable && !data.isEmpty && drag == nil && orderDrag == nil && !drawing.busy && drawing.editor == nil
+        drawing.editable && !data.isEmpty && drag == nil && orderDrag == nil && alertDrag == nil && !drawing.busy && drawing.editor == nil
     }
     // Keep the text editor active until a chart click has supplied its price.
     private var ordersEditable: Bool { drawing.editable || (overview != nil && account.pendingLimit != nil) }
-    override var acceptsFirstResponder: Bool { ordersEditable && limitField == nil }
+    override var acceptsFirstResponder: Bool { (ordersEditable || alertDrag != nil) && limitField == nil }
 
     private var data = [Candle]()
     private var chartHours = TradingHours.extended
@@ -551,6 +581,11 @@ final class CandlePlot: NSView {
             port = Viewport(paneHeights: port.paneHeights, spacing: Viewport.initialSpacing(interval, compact: compact))
             drawing.cancel()
             drawing.scale = nil
+            alertDrag = nil
+            alertHandles.removeAll()
+            hoveredAlert = nil
+            hoveredOrder = nil
+            tradeLabels.removeAll()
             orderHandles.removeAll()
             orderDrag = nil
             orderNotice = nil
@@ -610,6 +645,9 @@ final class CandlePlot: NSView {
                 pendingFill = nil
             }
             pointer = nil
+            alertDrag = nil
+            hoveredAlert = nil
+            hoveredOrder = nil
             drag = nil
         }
         super.viewWillMove(toWindow: newWindow)
@@ -625,7 +663,27 @@ final class CandlePlot: NSView {
         return line != nil && drawing.hit(point) == nil ? line : nil
     }
 
+    private func alertHandle(at point: CGPoint) -> ChartAlertHandle? {
+        guard !alertHandles.isEmpty, drawing.tool == nil, !drawing.busy,
+              drawing.scale?.area.contains(point) == true else { return nil }
+        // The bell is always a dedicated target, even on a drawing or order at the same price.
+        if let bell = alertHandles.first(where: { $0.bell.contains(point) }) { return bell }
+        guard let nearest = alertHandles.min(by: { abs($0.y - point.y) < abs($1.y - point.y) }),
+              abs(nearest.y - point.y) <= 5, orderHandle(at: point) == nil, drawing.hit(point) == nil else { return nil }
+        return nearest
+    }
+
+    private func tradeLabel(at point: CGPoint) -> ChartTradeLabel? {
+        tradeLabels.last { $0.badge.contains(point) } ?? tradeLabels.last { $0.line.contains(point) }
+    }
+
+    private func accountTrade(at point: CGPoint) -> AccountTrade? {
+        guard !account.hidden, drawing.scale?.area.contains(point) == true else { return nil }
+        return accountTradeMarks.last { $0.contains(point) }?.trade
+    }
+
     private func cursor(at point: CGPoint) -> NSCursor {
+        if alertDrag != nil { return .resizeUpDown }
         if let orderDrag { return orderDrag.cancelling ? .pointingHand : .resizeUpDown }
         switch drag?.mode {
         case .pan: return .closedHand
@@ -640,9 +698,10 @@ final class CandlePlot: NSView {
         if point.y >= bottom { return .resizeLeftRight }
         guard point.x < right, point.y >= legendHeight else { return .arrow }
         if drawing.tool == nil {
+            if alertHandle(at: point) != nil { return .resizeUpDown }
             if let handle = orderHandle(at: point) { return handle.cancelRect.contains(point) ? .pointingHand : .resizeUpDown }
             if let (item, _) = drawing.hit(point) { return item.locked ? .pointingHand : .openHand }
-            if trade(at: point) != nil { return .pointingHand }
+            if tradeLabel(at: point) != nil || accountTrade(at: point) != nil || trade(at: point) != nil { return .pointingHand }
         }
         return .crosshair
     }
@@ -674,11 +733,18 @@ final class CandlePlot: NSView {
 
     override func mouseMoved(with event: NSEvent) {
         guard let point = updateCursor(for: event) else {
-            if pointer != nil { hover(nil) }
+            if pointer != nil || hoveredAlert != nil || hoveredOrder != nil { hover(nil) }
+            return
+        }
+        if limitField == nil, let alert = alertHandle(at: point) {
+            hover(nil)
+            hoveredAlert = alert.line.rule.id
+            toolTip = "\(alert.line.status.rawValue) · \(alert.line.rule.condition). Drag to change the level or right-click for alert options."
             return
         }
         if limitField == nil, let handle = orderHandle(at: point) {
             hover(nil)
+            hoveredOrder = handle.level
             switch handle.level {
             case .limit(let pending):
                 toolTip = handle.cancelRect.contains(point) ?
@@ -695,6 +761,11 @@ final class CandlePlot: NSView {
         }
         drawing.move(point, snap: event.modifierFlags.contains(.command))
         hover(point)
+        if drawing.tool == nil, let (item, _) = drawing.hit(point) {
+            toolTip = "\(item.tool.rawValue) · Right-click for drawing options."
+        } else if drawing.tool == nil, tradeLabel(at: point) != nil || accountTrade(at: point) != nil || trade(at: point) != nil {
+            toolTip = "Right-click for trade options."
+        }
     }
     override func mouseExited(with event: NSEvent) {
         if drag == nil && !drawing.busy { restoreCursor() }
@@ -726,6 +797,18 @@ final class CandlePlot: NSView {
                 drag = (.resize(divider, initialHeight: paneHeight(divider), otherHeight: other), point, port, false)
             }
             hover(nil)
+            return
+        }
+        if event.modifierFlags.intersection([.shift, .command, .control]).isEmpty,
+           let handle = alertHandle(at: point), let scale = drawing.scale {
+            drag = nil
+            hover(nil)
+            if event.clickCount == 2 {
+                alerts?.perform(handle.line, .edit)
+            } else {
+                alertDrag = AlertDrag(handle: handle, scale: scale, start: point, point: point)
+                window?.makeFirstResponder(self)
+            }
             return
         }
         if event.clickCount == 1, event.modifierFlags.intersection([.shift, .command, .control]).isEmpty,
@@ -769,6 +852,12 @@ final class CandlePlot: NSView {
     }
 
     override func mouseDragged(with event: NSEvent) {
+        if alertDrag != nil {
+            alertDrag?.point = convert(event.locationInWindow, from: nil)
+            needsDisplay = true
+            cursorUpdate(with: event)
+            return
+        }
         if orderDrag != nil {
             orderDrag?.point = convert(event.locationInWindow, from: nil)
             needsDisplay = true
@@ -822,6 +911,19 @@ final class CandlePlot: NSView {
 
     override func mouseUp(with event: NSEvent) {
         defer { limitClick = nil; cursorUpdate(with: event) }
+        if var move = alertDrag {
+            alertDrag = nil
+            needsDisplay = true
+            move.point = convert(event.locationInWindow, from: nil)
+            guard move.moved, visibleRect.contains(move.point), move.scale.area.contains(move.point),
+                  move.scale.area == drawing.scale?.area, move.scale.instrument.id == instrument.id else { return }
+            if let next = move.preview {
+                alerts?.perform(move.handle.line, .move(next.price))
+            } else {
+                showOrderNotice(move.handle.line.previous == nil ? "Choose a positive price" : "Keep the same side of the previous close")
+            }
+            return
+        }
         if let price = limitClick, let drag, !drag.moved, let limitField {
             self.drag = nil
             let point = convert(event.locationInWindow, from: nil)
@@ -898,9 +1000,27 @@ final class CandlePlot: NSView {
     override func menu(for event: NSEvent) -> NSMenu? {
         activate?()
         let point = convert(event.locationInWindow, from: nil)
-        let existing = drawing.menu(at: point)
-        let menu = existing ?? NSMenu()
+        if let handle = alertHandle(at: point), let alerts {
+            let menu = NSMenu()
+            let line = handle.line
+            menu.addItem(withTitle: "\(line.rule.condition) · \(line.status.rawValue)", action: nil, keyEquivalent: "")
+            menu.addItem(ChartMenuAction("Edit Alert…") { alerts.perform(line, .edit) })
+            let toggle = line.status == .active ? "Pause Alert" : line.status == .expired ? "Rearm Without Expiry" : "Enable Alert"
+            menu.addItem(ChartMenuAction(toggle) { alerts.perform(line, .toggle) })
+            menu.addItem(.separator())
+            menu.addItem(ChartMenuAction("Delete Alert…") { alerts.perform(line, .delete) })
+            return menu
+        }
         let level = orderHandle(at: point)?.level
+        let existing = level == nil ? drawing.menu(at: point) : nil
+        let menu = existing ?? NSMenu()
+        func copyPrice(_ price: Double, _ name: String) {
+            let value = String(format: "%.*f", instrument.decimals, price)
+            menu.addItem(ChartMenuAction("Copy \(name) · \(instrument.formatPrice(price))") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(value, forType: .string)
+            })
+        }
         if case .limit(let pending) = level {
             if !menu.items.isEmpty { menu.addItem(.separator()) }
             let title = "Cancel Iris Paper \(pending.title) at \(instrument.formatPrice(pending.order.price))"
@@ -911,6 +1031,26 @@ final class CandlePlot: NSView {
             menu.addItem(ChartMenuAction("Remove pending \(exit.rawValue) at \(instrument.formatPrice(price))") { [weak self] in
                 self?.removeLimitExit(exit, from: pending)
             })
+        } else if case .exit(let position, let exit) = level,
+                  let price = exit == .target ? position.levels.target : position.levels.stop {
+            copyPrice(price, "\(exit.rawValue) Price")
+        } else if level == nil, existing == nil, !account.hidden, let tag = tradeLabel(at: point) {
+            menu.addItem(withTitle: tag.title, action: nil, keyEquivalent: "")
+            copyPrice(tag.price, "Price")
+        } else if level == nil, existing == nil, let match = accountTrade(at: point) {
+            menu.addItem(withTitle: match.summary, action: nil, keyEquivalent: "")
+            func leg(_ fill: BrokerFill, _ title: String) {
+                if fill.index(in: data, instrument: instrument, interval: interval) != nil {
+                    menu.addItem(ChartMenuAction("Show \(title) Candle") { [weak self] in self?.revealAccountTrade(fill) })
+                }
+                copyPrice(fill.price, "\(title) Price")
+            }
+            leg(match.entry, "Entry")
+            if let exit = match.exit { leg(exit, "Exit") }
+        } else if level == nil, existing == nil, let match = trade(at: point) {
+            menu.addItem(ChartMenuAction("Inspect Simulated Trade") { [weak self] in self?.reveal(match) })
+            copyPrice(match.position.price, "Entry Price")
+            copyPrice(match.price, "Exit Price")
         }
         guard let alerts, let threshold = chartPrice(at: point) else { return menu.items.isEmpty ? nil : menu }
         if !menu.items.isEmpty { menu.addItem(.separator()) }
@@ -929,13 +1069,14 @@ final class CandlePlot: NSView {
     override func keyDown(with event: NSEvent) {
         switch event.keyCode {
         case 53: cancelOperation(nil)
-        case 51, 117: if orderDrag == nil { drawing.deleteSelection() }
+        case 51, 117: if orderDrag == nil && alertDrag == nil { drawing.deleteSelection() }
         default: super.keyDown(with: event)
         }
     }
 
     override func cancelOperation(_ sender: Any?) {
-        if orderDrag != nil {
+        if orderDrag != nil || alertDrag != nil {
+            alertDrag = nil
             orderDrag = nil
             needsDisplay = true
             restoreCursor()
@@ -967,7 +1108,7 @@ final class CandlePlot: NSView {
     }
 
     func scroll(at point: CGPoint, dx: CGFloat, dy: CGFloat, precise: Bool) {
-        guard orderDrag == nil, point.y < chartBottom else { return }
+        guard orderDrag == nil, alertDrag == nil, point.y < chartBottom else { return }
         let sideways = abs(dx) > abs(dy)
         if sideways && point.y < bottom && point.x < right {
             pan(dx * (precise ? 1 : 12), to: point)
@@ -979,7 +1120,7 @@ final class CandlePlot: NSView {
     }
 
     override func magnify(with event: NSEvent) {
-        guard orderDrag == nil else { return }
+        guard orderDrag == nil, alertDrag == nil else { return }
         activate?()
         let point = convert(event.locationInWindow, from: nil)
         zoom(1 + event.magnification, at: point)
@@ -1031,6 +1172,8 @@ final class CandlePlot: NSView {
     }
 
     private func hover(_ point: CGPoint?) {
+        hoveredAlert = nil
+        hoveredOrder = nil
         pointer = point.flatMap { $0.x >= 0 && $0.y >= legendHeight && $0.x <= right && $0.y < bottom && !data.isEmpty ? $0 : nil }
         syncHover()
         let detail = hasWave ? hoveredIndex.flatMap { wavePoints[$0]?.details } : nil
@@ -1070,6 +1213,7 @@ final class CandlePlot: NSView {
     }
 
     func reset() {
+        alertDrag = nil
         drag = nil
         orderDrag = nil
         selectedTrade = nil
@@ -1211,6 +1355,7 @@ final class CandlePlot: NSView {
     }
 
     private func displayedPrices(_ indices: ClosedRange<Int>, levels: [Level]) -> (top: Double, range: Double) {
+        if let alertDrag { return (alertDrag.scale.top, alertDrag.scale.range) }
         let fit = port.pinnedPrices ?? fittedPrices(indices, levels: levels)
         return (orderDrag?.scale.top ?? fit.top - fit.range * port.priceOffset,
                 orderDrag?.scale.range ?? fit.range * port.priceSpan)
@@ -1219,11 +1364,14 @@ final class CandlePlot: NSView {
     override func draw(_ dirtyRect: NSRect) {
         tradeMarks.removeAll(keepingCapacity: true)
         accountTradeMarks.removeAll(keepingCapacity: true)
+        tradeLabels.removeAll(keepingCapacity: true)
+        alertHandles.removeAll(keepingCapacity: true)
         orderHandles.removeAll()
         Ink.surface(dark).setFill()
         bounds.fill()
         guard right > 40, bottom > 60, !data.isEmpty, let cg = NSGraphicsContext.current?.cgContext else {
             orderDrag = nil
+            alertDrag = nil
             drawing.scale = nil
             return
         }
@@ -1246,14 +1394,15 @@ final class CandlePlot: NSView {
         let height = priceHeight
         let area = CGRect(x: 0, y: priceTop, width: right, height: height)
         if let orderDrag, orderDrag.scale.area != area || !ordersEditable { self.orderDrag = nil }
+        if let alertDrag, alertDrag.scale.area != area { self.alertDrag = nil }
         let (top, range) = displayedPrices(indices, levels: levels)
         let axis = (bounds.width + right) / 2
         let scale = window?.backingScaleFactor ?? 2
         func snap(_ v: CGFloat) -> CGFloat { (v * scale).rounded() / scale }
         func y(_ p: Double) -> CGFloat { snap(priceTop + (top - p) / range * height) }
-        func line(_ from: CGPoint, _ to: CGPoint, _ color: NSColor, dashed: Bool = false) {
+        func line(_ from: CGPoint, _ to: CGPoint, _ color: NSColor, dashed: Bool = false, bold: Bool = false) {
             cg.setStrokeColor(color.cgColor)
-            cg.setLineWidth(dashed ? 1 : 1 / scale)
+            cg.setLineWidth(bold ? 2.5 : dashed ? 1 : 1 / scale)
             cg.setLineDash(phase: 0, lengths: dashed ? [4, 3] : [])
             cg.move(to: from)
             cg.addLine(to: to)
@@ -1295,17 +1444,27 @@ final class CandlePlot: NSView {
         }
         // Keep the current price, countdown and crosshair ahead of alert labels.
         var alertLabels = [CGFloat]()
-        for threshold in alerts?.levels ?? [] {
-            let pos = y(threshold)
+        let emphasized = alertDrag?.handle.line.rule.id ?? hoveredAlert
+        for original in alerts?.lines ?? [] {
+            let focused = original.rule.id == emphasized
+            let alert = focused ? alertDrag?.preview ?? original : original
+            let pos = y(alert.price)
             guard pos >= priceTop, pos <= priceBottom else { continue }
-            let tint = Ink.color(dark ? 0xf6b957 : 0xaf6000)
-            line(CGPoint(x: 0, y: pos), CGPoint(x: right, y: pos), tint.withAlphaComponent(0.78), dashed: true)
+            let active = alert.status == .active
+            let tint = active ? Ink.color(dark ? 0xf6b957 : 0xaf6000) : label
+            let stroke = tint.withAlphaComponent(focused ? 1 : active ? 0.78 : 0.52)
+            line(CGPoint(x: 0, y: pos), CGPoint(x: right, y: pos), stroke, dashed: true, bold: focused)
+            var bell = CGRect(x: right - 25, y: max(priceTop, min(priceBottom - 20, pos - 10)), width: 20, height: 20)
+            while bell.minX > 22 && alertHandles.contains(where: { $0.bell.intersects(bell) }) {
+                bell.origin.x -= 22
+            }
+            alertHandles.append(ChartAlertHandle(line: alert, y: pos, bell: bell))
             guard pos >= priceTop + 11, pos <= priceBottom - 11,
                   !showBadge || pos < badgeY - 23 || pos > badgeY + extra + 23,
                   cursorY.map({ abs(pos - $0) > 22 }) ?? true,
                   !alertLabels.contains(where: { abs($0 - pos) < 22 }) else { continue }
             alertLabels.append(pos)
-            text(instrument.formatPrice(threshold), center: CGPoint(x: axis, y: pos), fill: Ink.color(0xa85904),
+            text(instrument.formatPrice(alert.price), center: CGPoint(x: axis, y: pos), fill: active ? Ink.color(0xa85904) : .systemGray,
                  width: bounds.width - right - 5)
         }
         let step = gridStep(range / max(2, height / (overview != nil ? 24 : compact ? 44 : 54)))
@@ -1443,9 +1602,13 @@ final class CandlePlot: NSView {
             shape.drawResult(cg, result: result, scale: drawingScale, dark: dark, time: time,
                              strip: CGRect(x: 0, y: indicatorHeight, width: bounds.width, height: planHeight))
         }
-        drawing.draw(cg, scale: drawingScale, compact: compact, dark: dark, overview: overview != nil)
-        orderHandles = account.draw(in: cg, scale: drawingScale, indices: indices, dark: dark, pointer: pointer,
-                                   zone: calendar.timeZone, trades: accountTradeMarks, moving: orderDrag?.price == nil ? nil : orderDrag?.handle.level)
+        let overlayPoint = drawing.tool == nil && drag == nil && limitField == nil ? pointer : nil
+        let highlighted = overlayPoint.flatMap { drawing.hit($0)?.0.id }
+        drawing.draw(cg, scale: drawingScale, compact: compact, dark: dark, overview: overview != nil, highlighted: highlighted)
+        let tradePoint = highlighted == nil ? overlayPoint : nil
+        orderHandles = account.draw(in: cg, scale: drawingScale, indices: indices, dark: dark, pointer: tradePoint,
+                                   zone: calendar.timeZone, trades: accountTradeMarks, moving: orderDrag?.price == nil ? nil : orderDrag?.handle.level,
+                                   hoveredOrder: hoveredOrder, collect: { self.tradeLabels.append($0) })
         if indicators.rsi { drawRSI(cg, indices: indices) }
         if hasWave { drawWave(cg, indices: indices, yPrice: y) }
         if let timeline, let time = timeline.cursor, let synced, inspecting {
@@ -1506,9 +1669,29 @@ final class CandlePlot: NSView {
         }
         if !account.hidden, let simulation { drawSimulation(simulation, cg, indices: indices, y: y) }
         if indicatorHeight > 0 { drawLegend(cg, selected: hoveredIndex ?? data.count - 1) }
-        if let pointer, orderDrag == nil, drawing.tool == nil {
+        if let pointer = tradePoint, orderDrag == nil {
             for mark in accountTradeMarks.reversed() {
                 if mark.inspect(pointer, area: area, dark: dark, zone: calendar.timeZone, cg: cg) { break }
+            }
+        }
+        for handle in alertHandles {
+            let alert = handle.line
+            let active = alert.status == .active
+            let focused = alert.rule.id == emphasized
+            let tint = active ? Ink.color(dark ? 0xf6b957 : 0xaf6000) : label
+            let symbol = active ? "bell.fill" : "bell.slash.fill"
+            let icon = NSImage(systemSymbolName: symbol, accessibilityDescription: alert.status.rawValue)
+            let config = NSImage.SymbolConfiguration(paletteColors: [focused ? Ink.surface(dark) : tint])
+            (focused ? tint : Ink.surface(dark)).setFill()
+            NSBezierPath(ovalIn: handle.bell).fill()
+            icon?.withSymbolConfiguration(config)?.draw(in: handle.bell.insetBy(dx: 3, dy: 3), from: .zero,
+                                                       operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+            if focused {
+                let title = alert.rule.metric == .movement ? alert.rule.condition + " · " : ""
+                let value = instrument.formatPrice(alert.price)
+                let tag = right < 235 ? value : "\(alert.status.rawValue) · \(title)\(value)"
+                let ty = handle.y < priceTop + 35 ? handle.y + 23 : handle.y - 23
+                text(tag, center: CGPoint(x: right / 2, y: ty), fill: active ? Ink.color(0xa85904) : .systemGray)
             }
         }
         if let move = orderDrag, let practice,
@@ -1844,10 +2027,12 @@ private extension CandlePlot {
             }
         }
 
+        let hoveredEntry = pointer.flatMap { trade(at: $0)?.position.entry }
         func pins(_ mark: TradeMark) {
             let color = result(mark.trade)
-            line(mark.entry, mark.exit, surface, 3.5)
-            line(mark.entry, mark.exit, label, 1.6, dash: [4, 3])
+            let hot = hoveredEntry == mark.trade.position.entry
+            line(mark.entry, mark.exit, surface, hot ? 5 : 3.5)
+            line(mark.entry, mark.exit, hot ? color : label, hot ? 3 : 1.6, dash: [4, 3])
             if mark.crowded {
                 for (point, pin, tint) in [(mark.entry, mark.entryPin, blue), (mark.exit, mark.exitPin, color)] {
                     line(point, pin, tint, 1.5)

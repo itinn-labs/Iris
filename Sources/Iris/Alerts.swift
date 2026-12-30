@@ -97,6 +97,9 @@ struct AlertHit: Identifiable, Codable {
     var demoInterval: Interval?
     var silenced: Bool?
     var read: Bool?
+    var scanName: String?
+    var groupSymbols: [String]?
+    var title: String { scanName.map { "Smart list · " + $0 } ?? rule.condition }
     var interval: Interval { rule.signal?.interval ?? demoInterval ?? rule.priceInterval ?? .five }
 
     // Encode the immutable demo chart once. A busy History can hold 8,000 bars.
@@ -137,10 +140,10 @@ final class AlertBook {
     @ObservationIgnored var changed: ((AlertRule?) -> Void)?
     @ObservationIgnored var deliver: ((AlertHit) -> Void)?
     @ObservationIgnored var openHit: ((AlertHit) -> Void)?
-    @ObservationIgnored var showPanel: ((Instrument, Double?, Bool, MarketStore?) -> Void)?
+    @ObservationIgnored var showPanel: ((Instrument, Double?, Bool, MarketStore?, AlertPanel.Selection?) -> Void)?
 
     func present(_ item: Instrument, _ price: Double?, _ create: Bool, from store: MarketStore? = nil) {
-        showPanel?(item, price, create, store)
+        showPanel?(item, price, create, store, nil)
     }
     let notifications = AlertNotifications()
 
@@ -162,10 +165,16 @@ final class AlertBook {
         expire(at: .now)
     }
 
-    // Chart levels and watchlist bells only depend on enabled definitions.
-    // Keep repeating crossings and history changes from redrawing every tile.
+    // Chart lines include inactive definitions. The watchlist and evaluator still
+    // filter by status. History changes don't invalidate all the chart tiles.
     private func indexRules() {
-        indexed = Dictionary(grouping: state.rules.enumerated().filter { $0.element.enabled }) { $0.element.symbol }
+        indexed = Dictionary(grouping: state.rules.enumerated()) { $0.element.symbol }
+    }
+
+    func lines(for symbol: String, source: AlertQuote.Source?, previous: Double?) -> [AlertLayer.Line] {
+        (indexed[symbol] ?? []).compactMap { _, rule in
+            rule.source == source ? AlertLayer.Line(rule, previous: previous) : nil
+        }
     }
 
     private func persist() {
@@ -329,7 +338,11 @@ final class AlertBook {
                          demoBars: current.source == .demo ? Array(input.bars.suffix(80)) : nil)], at: now)
     }
 
-    private func record(_ events: [AlertHit], at date: Date) {
+    func recordScan(_ events: [AlertHit], at date: Date) {
+        record(events, at: date, grouped: true)
+    }
+
+    private func record(_ events: [AlertHit], at date: Date, grouped: Bool = false) {
         let hits = events.map { hit in
             var saved = hit
             saved.packSnapshot()
@@ -342,16 +355,55 @@ final class AlertBook {
             state.history = Array((hits + state.history).prefix(100))
             state.unread = unreadCount > 0
         }
-        let completed = hits.contains { !$0.rule.repeating }
+        let completed = !grouped && hits.contains { !$0.rule.repeating }
         if completed { indexRules() }
         persist()
-        for hit in hits where hit.silenced != true { deliver?(hit) }
+        let visible = hits.filter { $0.silenced != true }
+        if grouped {
+            for source in AlertQuote.Source.allCases {
+                let batch = visible.filter { $0.rule.source == source }
+                guard var first = batch.first else { continue }
+                if batch.count > 1 { first.groupSymbols = batch.map { $0.rule.symbol } }
+                deliver?(first)
+            }
+        } else {
+            for hit in visible { deliver?(hit) }
+        }
         if completed { changed?(nil) }
     }
 }
 
 struct AlertLayer {
-    let levels: [Double]
+    struct Line: Equatable {
+        let rule: AlertRule
+        let previous: Double?
+        let price: Double
+        let status: AlertRule.Status
+
+        init?(_ rule: AlertRule, previous: Double?) {
+            guard let price = rule.level(previous: previous), price.isFinite else { return nil }
+            self.rule = rule
+            self.previous = rule.metric == .movement ? previous : nil
+            self.price = price
+            status = rule.status(at: .now)
+        }
+
+        func moved(to price: Double) -> Line? {
+            guard price > 0, price.isFinite else { return nil }
+            var next = rule
+            if let previous {
+                let percent = (price - previous) / previous * (rule.upward ? 100 : -100)
+                next.threshold = (percent * 100).rounded() / 100
+            } else {
+                next.threshold = price
+            }
+            return next.valid ? Line(next, previous: previous) : nil
+        }
+    }
+
+    enum Action { case edit, delete, toggle, move(Double) }
+    let lines: [Line]
+    let perform: (Line, Action) -> Void
     let present: (Double?) -> Void
 }
 
@@ -359,10 +411,24 @@ extension StudioModel {
     func alertLayer(for store: MarketStore) -> AlertLayer {
         let item = store.instrument
         let source = alertSource(for: item)
-        let levels = alerts.active(for: item.id).compactMap { rule in
-            rule.source == source ? rule.level(previous: store.previousClose) : nil
-        }
-        return AlertLayer(levels: levels) { [weak alerts, weak store] price in
+        let lines = alerts.lines(for: item.id, source: source, previous: store.previousClose)
+        return AlertLayer(lines: lines, perform: { [weak self, weak store] line, action in
+            // A quote, another chart or the editor may have changed the rule during a drag.
+            guard let self, let store, store.instrument.id == item.id, self.alertSource(for: item) == source,
+                  let rule = self.alerts.rules.first(where: { $0.id == line.rule.id }),
+                  rule.source == source, rule.symbol == item.id,
+                  rule.metric == line.rule.metric, rule.upward == line.rule.upward, rule.threshold == line.rule.threshold,
+                  let current = AlertLayer.Line(rule, previous: store.previousClose),
+                  current.previous == line.previous, current.status == line.status else { return }
+            switch action {
+            case .edit: self.alerts.showPanel?(item, nil, false, store, .edit(rule))
+            case .delete: self.alerts.showPanel?(item, nil, false, store, .delete(rule))
+            case .toggle: self.alerts.toggle(rule)
+            case .move(let price):
+                guard let next = current.moved(to: price), next.rule.threshold != rule.threshold else { return }
+                self.alerts.save(next.rule)
+            }
+        }) { [weak alerts, weak store] price in
             alerts?.present(item, price, price != nil, from: store)
         }
     }

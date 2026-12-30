@@ -1,5 +1,11 @@
 import AppKit
 
+struct ChartTradeLabel {
+    let title: String
+    let price: Double
+    let badge, line: CGRect
+}
+
 // Anchor each badge to its price. Keep the marker visible even when the label
 // would cover another fill. Place editable levels before trade annotations.
 struct ChartBadges {
@@ -62,7 +68,8 @@ struct ChartBadges {
 
 extension AccountOverlay {
     func draw(in cg: CGContext, scale: DrawingScale, indices: ClosedRange<Int>, dark: Bool, pointer: CGPoint?,
-              zone: TimeZone, trades: [AccountTradeMark], moving: ChartOrderLevel? = nil) -> [ChartOrderHandle] {
+              zone: TimeZone, trades: [AccountTradeMark], moving: ChartOrderLevel? = nil,
+              hoveredOrder: ChartOrderLevel? = nil, collect: (ChartTradeLabel) -> Void = { _ in }) -> [ChartOrderHandle] {
         guard pendingLimit != nil || !holdings.isEmpty || !orders.isEmpty || !fills.isEmpty else { return [] }
         var handles: [ChartOrderHandle] = []
         let area = scale.area
@@ -119,10 +126,12 @@ extension AccountOverlay {
                 }
             }
             let outside = p.y < area.minY || p.y > area.maxY
+            let line = CGRect(x: left, y: p.y - 4, width: area.maxX - left, height: 8)
+            let hot = control.map { $0 == hoveredOrder } ?? (pointer.map { line.contains($0) } ?? false)
             if !outside {
                 levelLines.append(CGRect(x: left, y: p.y - 2, width: area.maxX - left, height: 4))
                 cg.setStrokeColor(color.withAlphaComponent(0.85).cgColor)
-                cg.setLineWidth(1.3)
+                cg.setLineWidth(hot ? 2.8 : 1.3)
                 cg.setLineDash(phase: 0, lengths: order ? [5, 4] : [])
                 cg.move(to: CGPoint(x: left, y: p.y))
                 cg.addLine(to: CGPoint(x: area.maxX, y: p.y))
@@ -147,8 +156,13 @@ extension AccountOverlay {
                 rect = compact.label(short, pin: pin, center: center, ink: color, cg: cg, trailing: trailing, allowMargins: true)
                 if let rect { badges.used.append(rect) }
             }
+            if let rect, hot || pointer.map({ rect.contains($0) }) == true {
+                color.setStroke()
+                let edge = NSBezierPath(roundedRect: rect, xRadius: 5, yRadius: 5)
+                edge.lineWidth = 2
+                edge.stroke()
+            }
             if let control {
-                let line = CGRect(x: left, y: p.y - 4, width: area.maxX - left, height: 8)
                 let handle = ChartOrderHandle(level: control, badge: rect ?? .null, line: outside ? .null : line)
                 handles.append(handle)
                 if canCancel, let rect {
@@ -163,6 +177,8 @@ extension AccountOverlay {
                     }
                     cg.strokePath()
                 }
+            } else {
+                collect(ChartTradeLabel(title: title, price: price, badge: rect ?? .null, line: outside ? .null : line))
             }
             if let rect, let adding {
                 for (i, kind) in missing.enumerated() {
@@ -271,8 +287,11 @@ extension AccountOverlay {
             guard area.contains(p) else { continue }
             let color = f.reportedResult.map { ink($0 > 0) } ?? Ink.color(dark ? 0x94bdff : 0x214ea7)
             let sign: CGFloat = f.buy ? 1 : -1
+            let box = CGRect(x: p.x - 9, y: p.y - 9, width: 18, height: 18)
+            collect(ChartTradeLabel(title: "\(origin(f.contract, f.paper)) \(f.action) \(qty(f.quantity))",
+                                    price: f.price, badge: box, line: .null))
             ChartBadges.marker(cg, at: p, sign: sign, diamond: f.reportedResult != nil, color: color,
-                               dark: dark, radius: f == focus ? 7 : 5)
+                               dark: dark, radius: f == focus || pointer.map({ box.contains($0) }) == true ? 7 : 5)
             guard let pointer, abs(pointer.x - p.x) <= 9, abs(pointer.y - p.y) <= 9 else { continue }
             if !reserved {
                 for i in indices.dropLast(candleCount) { reserveCandle(i) }
@@ -288,7 +307,8 @@ extension AccountOverlay {
             text += "  ·  " + stamp.formatted(Date.FormatStyle(date: .omitted, time: .standard, timeZone: zone))
             badges.label(text, pin: p, center: center, ink: color, cg: cg, allowMargins: true)
         }
-        for mark in trades { mark.draw(cg, dark: dark) }
+        let hovered = pointer.flatMap { p in trades.lastIndex { $0.contains(p) } }
+        for i in trades.indices { trades[i].draw(cg, dark: dark, highlighted: i == hovered) }
         return handles
     }
 }

@@ -37,7 +37,7 @@ struct AlertReview: View {
         VStack(spacing: 0) {
             HStack {
                 VStack(alignment: .leading, spacing: 5) {
-                    Text("\(item.id) · \(hit.rule.condition)").font(.headline)
+                    Text("\(item.id) · \(hit.title)").font(.headline)
                     Text(hit.detail).foregroundStyle(.secondary)
                 }
                 Spacer()

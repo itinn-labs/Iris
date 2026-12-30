@@ -199,14 +199,14 @@ struct DrawingShape {
         return hypot(p.x - a.x - t * dx, p.y - a.y - t * dy) <= 5 ? .body : nil
     }
 
-    func draw(_ cg: CGContext, selected: Bool, dark: Bool, overview: Bool) {
+    func draw(_ cg: CGContext, selected: Bool, dark: Bool, overview: Bool, highlighted: Bool = false) {
         if item.tool.isPlan {
-            position?.draw(cg, selected: selected, dark: dark, overview: overview)
+            position?.draw(cg, selected: selected || highlighted, dark: dark, overview: overview)
             return
         }
         let ink = Ink.overlay(item.color, dark: dark)
         let surface = Ink.surface(dark)
-        cg.setLineWidth(overview ? 1 : CGFloat(item.width))
+        cg.setLineWidth((overview ? 1 : CGFloat(item.width)) + (highlighted ? 1.5 : 0))
         cg.setLineDash(phase: 0, lengths: item.stroke.pattern)
         cg.setStrokeColor(ink.cgColor)
         if item.tool == .zone || item.tool == .measure {
@@ -230,6 +230,11 @@ struct DrawingShape {
             surface.withAlphaComponent(0.94).setFill()
             let background = NSBezierPath(roundedRect: label, xRadius: 4, yRadius: 4)
             background.fill()
+            if highlighted {
+                ink.setStroke()
+                background.lineWidth = 1.5
+                background.stroke()
+            }
             if let detail {
                 ink.withAlphaComponent(0.4).setStroke()
                 background.stroke()

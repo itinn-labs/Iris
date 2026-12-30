@@ -68,10 +68,16 @@ final class Workspace: Identifiable {
         let charts: [ChartSetup]
         let windows: [ChartSetup]
         var overview: OverviewOptions?
+        var scan: ScanSpec?
         var drawingID: UUID?
         var crosshairSync: Bool?
     }
 
+    var scan: ScanSpec?
+    var readings: [ScanRow] = []
+    var matches: [ScanRow] { scan?.layout.ordered(readings.filter { $0.matches == true }) ?? [] }
+    @ObservationIgnored var scanBaseline = [String: ScanRow]()
+    @ObservationIgnored var scanEngine = ScanEngine()
     private(set) var drawingID = UUID()
     var name: String
     var layout: ChartLayout
@@ -99,7 +105,7 @@ final class Workspace: Identifiable {
 
     var configuration: Configuration {
         Configuration(name: name, layout: layout, focus: focus, charts: panes.map(\.setup), windows: windows.map(\.setup),
-                      overview: overview, drawingID: drawingID, crosshairSync: crosshairSync)
+                      overview: overview, scan: scan, drawingID: drawingID, crosshairSync: crosshairSync)
     }
 
     init(name: String, layout: ChartLayout = .single, focus: Int = 0, panes: [ChartPane]) {
@@ -116,6 +122,12 @@ final class Workspace: Identifiable {
         }
         self.init(name: config.name, layout: config.layout, focus: config.focus, panes: config.charts.map(restore))
         if !copy, let id = config.drawingID { drawingID = id }
+        scan = config.scan
+        if copy {
+            scan?.notifyEntry = false
+            scan?.notifyTrend = false
+            scan?.badge = false
+        }
         overview = config.overview
         crosshairSync = config.crosshairSync
         windows = config.windows.map(restore)
@@ -138,6 +150,16 @@ final class StudioModel {
     @ObservationIgnored private var signalLoop: Task<Void, Never>?
     let alerts: AlertBook
     let watchlists: Watchlists
+    private(set) var scanPresets: [ScanPreset]
+    @ObservationIgnored private var scanLoop: Task<Void, Never>?
+    @ObservationIgnored private var scanWarmup: MarketStore?
+    @ObservationIgnored private var scanHours = [Int: [Candle]]()
+    @ObservationIgnored private var scanGeneration = 0
+    var smartList: UUID? { didSet { syncWatchFeeds() } }
+    var menuMatches: Int? {
+        let pinned = workspaces.filter { $0.scan?.badge == true }
+        return pinned.isEmpty ? nil : Set(pinned.flatMap { $0.matches.map(\.id) }).count
+    }
     private(set) var watchFeeds: [String: MarketStore] = [:]
     let providers: DataProviders
     let marketRefresh = MarketRefresh()
@@ -212,6 +234,7 @@ final class StudioModel {
     init(defaults: UserDefaults, practiceURL: URL? = nil, paper: PaperSession = PaperSession(), providers: DataProviders? = nil,
          startBroker: @escaping StartBroker = { try $0.connect(port: $1, onEvent: $2) }) {
         self.defaults = defaults
+        scanPresets = defaults.data(forKey: "scannerPresets").flatMap { try? JSONDecoder().decode([ScanPreset].self, from: $0) } ?? []
         self.paper = paper
         self.startBroker = startBroker
         tradesHidden = defaults.bool(forKey: "hideChartTrades")
@@ -549,6 +572,7 @@ final class StudioModel {
 
     func removeCurrent() {
         guard workspaces.count > 1, let index = workspaces.firstIndex(where: { $0 === current }) else { return }
+        if current.drawingID == smartList { smartList = nil }
         drawings.removeWorkspace(current.drawingID)
         workspaces.remove(at: index)
         select(workspaces[min(index, workspaces.count - 1)])
@@ -632,6 +656,10 @@ final class StudioModel {
             portfolio.receive(event)
             return
         }
+        if event.id > 0, let scanWarmup, scanWarmup.requestID == event.id {
+            scanWarmup.receive(event)
+            return
+        }
         if event.id > 0, let preloading, preloading.requestID == event.id {
             preloading.receive(event)
             return
@@ -680,6 +708,7 @@ final class StudioModel {
     func willSleep() {
         guard !sleeping else { return }
         sleeping = true
+        resetScans()
         signalCursors.removeAll()
         providers.credits.sleeping = true
         if paper.port != nil { paper.disconnect("Mac went to sleep. Reconnect paper trading manually.") }
@@ -717,6 +746,9 @@ final class StudioModel {
 
     func stop() {
         endReview()
+        scanLoop?.cancel()
+        scanLoop = nil
+        resetScans()
         signalLoop?.cancel()
         signalLoop = nil
         for feed in signalFeeds.values { feed.stop() }
@@ -750,6 +782,7 @@ final class StudioModel {
     }
 
     private func endSession() {
+        resetScans()
         stopPreload()
         practice.suspendPrices()
         for feed in practiceFeeds.values { feed.stop() }
@@ -812,20 +845,35 @@ extension StudioModel {
 
     var watchStores: [MarketStore] {
         guard watchlists.visible else { return [] }
+        if let tab = workspaces.first(where: { $0.drawingID == smartList }) { return scanStores(tab) }
         let charts = watchedCharts
         return watchlists.current.symbols.compactMap { charts[$0] ?? watchFeeds[$0] }
     }
 
     func includingWatchlist(_ stores: [MarketStore]) -> [MarketStore] {
-        let active = Set(stores.map(ObjectIdentifier.init))
-        return stores + watchStores.filter { !active.contains(ObjectIdentifier($0)) }
+        var seen = Set(stores.map(ObjectIdentifier.init))
+        let visible = watchlists.studioVisible && current.scan != nil ? scanStores(current) : []
+        return stores + (watchStores + visible).filter { seen.insert(ObjectIdentifier($0)).inserted }
     }
 
     private func syncWatchFeeds() {
-        guard watchlists.visible || !watchFeeds.isEmpty || !alerts.rules.isEmpty || !signalStores.isEmpty else { return }
+        let scans = activeScans
+        if !scans.isEmpty || scanLoop != nil { syncScans(scans) }
+        guard !scans.isEmpty || watchlists.visible || !watchFeeds.isEmpty || !alerts.rules.isEmpty || !signalStores.isEmpty else { return }
         defer { syncSignalFeeds() }
         let charts = watchedCharts
-        var needed = watchlists.visible ? watchlists.items.filter { charts[$0.id] == nil } : []
+        var needed = watchlists.visible && smartList == nil ? watchlists.items.filter { charts[$0.id] == nil } : []
+        var scanIDs = Set<String>()
+        for workspace in scans {
+            for item in scanItems(workspace) {
+                // A background badge or monitor cannot use delayed bars.
+                if workspace !== current && !(watchlists.visible && workspace.drawingID == smartList) &&
+                    providers.provider(for: item) == .marketData { continue }
+                guard scanIDs.insert(item.id).inserted else { continue }
+                if scanChart(item, preferred: charts[item.id]) != nil { continue }
+                if !needed.contains(where: { $0.id == item.id }) { needed.append(item) }
+            }
+        }
         let visible = Set(needed.map(\.id))
         var ids = visible
         let active = Set(current.active.map { $0.store.instrument.id })
@@ -843,7 +891,7 @@ extension StudioModel {
             watchFeeds.removeValue(forKey: id)?.stop()
         }
         for item in needed {
-            let interval = providers.provider(for: item) == .csv ? providers.imports[item.id]?.interval ?? .fifteen : .fifteen
+            let interval = providers.provider(for: item) == .csv ? providers.imports[item.id]?.interval ?? .fifteen : scanIDs.contains(item.id) ? .five : .fifteen
             let pricesOnly = !visible.contains(item.id) && providers.provider(for: item) == .marketData
             let quotesOnly = !visible.contains(item.id) && alertSource(for: item) == .broker
             if let feed = watchFeeds[item.id], feed.interval == interval, feed.midpointOnly == pricesOnly {
@@ -1179,5 +1227,202 @@ extension StudioModel {
             if feed.forwardBars == nil { return "Waiting for streaming bars · \(feed.history(at: now))" }
         }
         return run.status
+    }
+}
+
+// Scanner tabs are also saved smart lists. The main chart remains available
+// to the menu bar, even when the current filter has no matches.
+extension StudioModel {
+    private var activeScans: [Workspace] {
+        workspaces.filter { workspace in
+            guard let spec = workspace.scan else { return false }
+            return spec.monitor || workspace === current || (watchlists.visible && smartList == workspace.drawingID)
+        }
+    }
+
+    func scanItems(_ workspace: Workspace) -> [Instrument] {
+        guard let scan = workspace.scan else { return [] }
+        let symbols: [String]
+        if let id = scan.list {
+            symbols = watchlists.lists.first { $0.id == id }?.symbols ?? []
+        } else { symbols = scan.symbols }
+        return symbols.compactMap { Instrument.find($0, names: settings.symbolNames) }
+    }
+
+    private func canScan(_ store: MarketStore) -> Bool {
+        let source = providers.provider(for: store.instrument)
+        return source == .marketData || source == .csv || 5.isMultiple(of: store.interval.minutes)
+    }
+
+    private func scanChart(_ item: Instrument, preferred: MarketStore?) -> MarketStore? {
+        guard let preferred else { return nil }
+        if canScan(preferred) { return preferred }
+        return current.active.first { $0.store.instrument.id == item.id && canScan($0.store) }?.store
+    }
+
+    func scanStores(_ workspace: Workspace) -> [MarketStore] {
+        let charts = watchedCharts
+        return scanItems(workspace).compactMap { item in
+            if let chart = scanChart(item, preferred: charts[item.id]) { return chart }
+            return watchFeeds[item.id]
+        }
+    }
+
+    func createScanner(_ name: String, items: [Instrument], list: UUID? = nil) {
+        guard canName(name, renaming: false), let first = items.first else { return }
+        var unique = Set<String>()
+        let ids = items.filter { unique.insert($0.id).inserted }.map { item in
+            settings.remember(item)
+            return item.id
+        }
+        var studies = Indicators()
+        studies.clear()
+        let chart = ChartSetup(symbol: first.id, interval: .five, indicators: studies)
+        let tab = Workspace(name: name.trimmingCharacters(in: .whitespacesAndNewlines), panes: [newPane(chart)])
+        tab.scan = ScanSpec(list: list, symbols: list == nil ? ids : [])
+        workspaces.append(tab)
+        select(tab)
+    }
+
+    func editScan(_ tab: Workspace, _ edit: (inout ScanSpec) -> Void) {
+        guard var spec = tab.scan else { return }
+        let before = spec
+        edit(&spec)
+        if spec.layout.filters.isEmpty { spec.notifyEntry = false }
+        if let key = spec.layout.sort, key != "symbol", !spec.layout.columns.contains(where: { $0.id == key }) {
+            spec.layout.sort = nil
+        }
+        guard spec != before else { return }
+        if spec.list != before.list || spec.symbols != before.symbols || spec.layout.filters != before.layout.filters ||
+            spec.layout.any != before.layout.any || spec.layout.frames != before.layout.frames ||
+            spec.layout.frame != before.layout.frame || spec.layout.trend != before.layout.trend ||
+            spec.layout.emaLength != before.layout.emaLength || spec.layout.hullLength != before.layout.hullLength ||
+            spec.notifyEntry != before.notifyEntry || spec.notifyTrend != before.notifyTrend {
+            tab.scanBaseline = [:]
+            tab.readings = []
+        }
+        tab.scan = spec
+        save()
+    }
+
+    func saveScanPreset(_ name: String, layout: ScanLayout) {
+        let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty else { return }
+        if let i = scanPresets.firstIndex(where: { $0.name.caseInsensitiveCompare(title) == .orderedSame }) {
+            scanPresets[i].layout = layout
+        } else {
+            scanPresets.append(ScanPreset(name: title, layout: layout))
+        }
+        defaults.set(try? JSONEncoder().encode(scanPresets), forKey: "scannerPresets")
+    }
+
+    func deleteScanPreset(_ id: UUID) {
+        scanPresets.removeAll { $0.id == id }
+        defaults.set(try? JSONEncoder().encode(scanPresets), forKey: "scannerPresets")
+    }
+
+    func openScanChart(_ item: Instrument, frame: Interval) {
+        let setup = ChartSetup(symbol: item.id, interval: frame, indicators: store.presets.current, chartHours: .extended)
+        let pane = newPane(setup)
+        current.windows.append(pane)
+        start(pane)
+        save()
+        windowsChanged?()
+    }
+
+    private func resetScans() {
+        scanGeneration += 1
+        scanWarmup?.stop()
+        scanWarmup = nil
+        scanHours.removeAll()
+        for tab in workspaces where tab.scan != nil {
+            tab.readings = []
+            tab.scanBaseline = [:]
+        }
+    }
+
+    private func syncScans(_ scans: [Workspace]) {
+        scanGeneration += 1
+        for tab in workspaces where tab.scan != nil {
+            let ids = Set(scanItems(tab).map(\.id))
+            tab.readings.removeAll { !ids.contains($0.id) }
+            tab.scanBaseline = tab.scanBaseline.filter { ids.contains($0.key) }
+            if !scans.contains(where: { $0 === tab }) {
+                tab.readings = []
+                tab.scanBaseline = [:]
+                tab.scanEngine = ScanEngine()
+            }
+        }
+        if scans.isEmpty {
+            scanLoop?.cancel()
+            scanLoop = nil
+            resetScans()
+        } else if scanLoop == nil {
+            scanLoop = Task { [weak self] in
+                while !Task.isCancelled, self != nil {
+                    await self?.checkScans(at: .now)
+                    do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                }
+            }
+        }
+    }
+
+    // One paced, historical-only hourly snapshot per listing supplements the
+    // short 5m feed for daily and 4h studies. Never spend extra API credits.
+    private func warmScan(_ stores: [MarketStore], now: Date) async {
+        guard ready, let broker else { return }
+        if let warm = scanWarmup {
+            if let feed = stores.first(where: { $0.instrument.id == warm.instrument.id }) {
+                if warm.awaitingHistory && now.timeIntervalSince(warm.requested) < 65 { return }
+                scanHours[feed.requestID] = warm.series.candles
+            }
+            warm.stop()
+            scanWarmup = nil
+        }
+        let generation = scanGeneration
+        var missing: MarketStore?
+        for store in stores where store.source == .connected && !store.awaitingHistory &&
+            !store.series.candles.isEmpty && scanHours[store.requestID] == nil {
+            let request = store.requestID
+            let cached = await store.cachedScanHours(at: now)
+            guard !Task.isCancelled, generation == scanGeneration, request == store.requestID else { return }
+            if let cached { scanHours[request] = cached }
+            else { missing = store; break }
+        }
+        guard let next = missing else { return }
+        var studies = Indicators()
+        studies.clear()
+        let chart = ChartSetup(symbol: next.instrument.id, interval: .hour, indicators: studies)
+        let feed = MarketStore(defaults: defaults, library: library, chart: chart)
+        feed.preload = true
+        feed.scannerHistory = true
+        feed.isOverview = true
+        feed.historyCache = next.historyCache
+        scanWarmup = feed
+        feed.beginConnection(broker)
+        feed.receive(BrokerEvent(kind: "ready"))
+    }
+
+    func checkScans(at now: Date) async {
+        guard !sleeping else { return }
+        let generation = scanGeneration
+        let tabs = activeScans
+        let long = tabs.filter { $0.scan?.layout.needsLongHistory == true }.flatMap { scanStores($0) }
+        let requested = Set(long.map(\.requestID))
+        scanHours = scanHours.filter { requested.contains($0.key) }
+        await warmScan(long, now: now)
+        guard !Task.isCancelled, generation == scanGeneration else { return }
+        for tab in tabs {
+            guard let spec = tab.scan else { continue }
+            let stores = scanStores(tab)
+            let inputs = stores.map { $0.scanSample(at: now, hours: scanHours[$0.requestID] ?? []) }
+            await tab.scanEngine.retain(Set(inputs.map(\.request)))
+            let rows = await tab.scanEngine.rows(inputs, layout: spec.layout)
+            guard !Task.isCancelled, !sleeping, generation == scanGeneration,
+                  inputs.map(\.request) == stores.map(\.requestID) else { return }
+            if tab.readings != rows { tab.readings = rows }
+            let hits = tab.scanEvents(rows, at: now)
+            if !hits.isEmpty { alerts.recordScan(hits, at: now) }
+        }
     }
 }

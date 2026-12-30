@@ -71,7 +71,7 @@ final class DrawingInteraction {
         if let plot { plot.window?.makeFirstResponder(plot) }
     }
 
-    func draw(_ cg: CGContext, scale: DrawingScale, compact: Bool, dark: Bool, overview: Bool) {
+    func draw(_ cg: CGContext, scale: DrawingScale, compact: Bool, dark: Bool, overview: Bool, highlighted: UUID? = nil) {
         self.scale = scale
         guard let layer, !layer.visible.isEmpty || preview != nil || magnet != nil else { return }
         cg.saveGState()
@@ -79,8 +79,9 @@ final class DrawingInteraction {
         cg.clip(to: scale.area)
         cg.setLineJoin(.round)
         func draw(_ item: ChartDrawing, handles: Bool) {
-            if item.tool.isPlan && !handles { return }
-            DrawingShape(item, scale: scale, compact: compact).draw(cg, selected: handles, dark: dark, overview: overview)
+            let hot = item.id == highlighted
+            if item.tool.isPlan && !handles && !hot { return }
+            DrawingShape(item, scale: scale, compact: compact).draw(cg, selected: handles, dark: dark, overview: overview, highlighted: hot)
         }
         for item in layer.visible where item.id != preview?.id {
             draw(item, handles: editable && item.id == selected && !item.locked)

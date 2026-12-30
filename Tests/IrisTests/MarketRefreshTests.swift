@@ -472,3 +472,29 @@ private actor SampleServer {
     model.providers.refresh.hybrid = false
     #expect(model.watchFeeds.isEmpty)
 }
+
+@Test @MainActor func scannerRespectsCreditsAndHistoricalBoundary() async throws {
+    let suite = UUID().uuidString
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let server = SampleServer(limit: 15)
+    let model = try await grid(defaults, server: server, symbols: Array(stocks.prefix(2)))
+    defer { model.stop() }
+    model.watchlists.add(Array(stocks.prefix(16)))
+    model.watchlists.studioVisible = true
+    model.createScanner("Delayed", items: model.watchlists.items, list: model.watchlists.current.id)
+    let tab = model.current
+    model.editScan(tab) { $0.badge = true; $0.notifyTrend = true }
+    let stores = model.includingWatchlist([model.store])
+    #expect(stores.count == 16 && Set(stores.map(\.requestID)).count == 16)
+    for _ in 0..<200 where stores.contains(where: { $0.history(at: .now) == "Waiting" }) {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    await model.checkScans(at: .now)
+    #expect(tab.readings.count == 16 && tab.matches.isEmpty)
+    #expect(await server.candles <= 5)
+    let before = await server.candles
+    await model.marketRefresh.run(stores, providers: model.providers, manual: true)
+    #expect(await server.candles == before && model.alerts.history.isEmpty)
+    #expect(await server.batches.isEmpty)
+}

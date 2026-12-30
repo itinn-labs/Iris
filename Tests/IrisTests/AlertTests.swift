@@ -122,15 +122,62 @@ import UserNotifications
     model.chooseWatchItem(qqq)
     #expect(model.watchFeeds.isEmpty && model.alertStore(qqq.id) === model.store)
     update(model.store.requestID, type: 1, age: 0, price: 104.5)
-    #expect(sent.isEmpty && model.alertLayer(for: model.store).levels == [105])
+    #expect(sent.isEmpty && model.alertLayer(for: model.store).lines.map(\.price) == [105])
     model.receive(BrokerEvent(id: model.store.requestID, kind: "last", value: 105.5))
-    #expect(sent.map(\.price) == [105.5] && model.alertLayer(for: model.store).levels.isEmpty)
+    #expect(sent.map(\.price) == [105.5])
+    #expect(model.alertLayer(for: model.store).lines.first?.status == .triggered)
+    #expect(model.alerts.active(for: qqq.id).isEmpty)
     model.chooseWatchItem(try #require(Instrument.find("MES")))
     model.alerts.toggle(try #require(model.alerts.rules.first))
     let next = try #require(model.watchFeeds[qqq.id])
     model.alerts.toggle(try #require(model.alerts.rules.first))
     update(next.requestID, type: 1, age: 0, price: 107)
     #expect(model.watchFeeds.isEmpty && sent.count == 1)
+}
+
+@Test @MainActor func chartAlertChangesAreScopedAndPreservePausedRules() throws {
+    let suite = UUID().uuidString
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let model = StudioModel(defaults: defaults)
+    defer { model.stop() }
+    let store = model.store
+    let symbol = store.instrument.id
+    let rule = AlertRule(symbol: symbol, source: .demo, threshold: 10000, repeating: true,
+                         enabled: false, priceInterval: .hour, silence: AlertSilence())
+    let other = AlertRule(symbol: symbol, source: .broker, threshold: 10000)
+    model.alerts.save(other)
+    model.alerts.save(rule)
+    let layer = model.alertLayer(for: store)
+    #expect(layer.lines.count == 1)
+    let line = try #require(layer.lines.first)
+    #expect(line.status == .paused && line.rule.id == rule.id)
+    layer.perform(line, .move(10001.25))
+    var changed = rule
+    changed.threshold = 10001.25
+    #expect(AlertBook(defaults: defaults).rules == [changed, other])
+    layer.perform(line, .move(9900))
+    #expect(model.alerts.rules == [changed, other])
+    let updated = model.alertLayer(for: store)
+    let next = try #require(updated.lines.first)
+    updated.perform(next, .toggle)
+    #expect(model.alerts.rules.first?.enabled == true)
+    model.alerts.remove(changed)
+    updated.perform(next, .move(9999))
+    #expect(model.alerts.rules == [other])
+}
+
+@Test func chartMovementAlertsKeepTheirMetricAndDirection() throws {
+    let down = AlertRule(symbol: "QQQ", source: .broker, metric: .movement, upward: false, threshold: 2)
+    #expect(AlertLayer.Line(down, previous: nil) == nil)
+    let line = try #require(AlertLayer.Line(down, previous: 500))
+    #expect(line.price == 490)
+    #expect(line.moved(to: 492.52)?.price == 492.5)
+    #expect(line.moved(to: 492.52)?.rule.threshold == 1.5)
+    #expect(line.moved(to: 501) == nil && line.moved(to: 0) == nil)
+    var up = down
+    up.upward = true
+    #expect(AlertLayer.Line(up, previous: 500)?.moved(to: 505)?.rule.threshold == 1)
 }
 
 @Test @MainActor func alertDemoSeparationAndHistoryLimit() throws {
@@ -263,7 +310,67 @@ import UserNotifications
     app.reviewWindow?.close()
     panel.close()
     try await render(view, "alert-studio")
-    #expect(plot.alerts?.levels.contains(threshold) == true)
+    #expect(plot.alerts?.lines.contains(where: { $0.price == threshold }) == true)
+
+    // Two rules at the same price must be independently reachable by their bells.
+    let paused = AlertRule(symbol: mes.id, source: .demo, threshold: threshold, repeating: true, enabled: false)
+    book.save(paused)
+    try await render(view, "alert-paused")
+    func chartEvent(_ type: NSEvent.EventType, _ p: CGPoint) throws -> NSEvent {
+        try #require(NSEvent.mouseEvent(with: type, location: plot.convert(p, to: nil), modifierFlags: [],
+                                        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: studio.windowNumber,
+                                        context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
+    }
+    func action(_ name: String, _ p: CGPoint) throws {
+        let menu = try #require(plot.menu(for: try chartEvent(.rightMouseDown, p)))
+        let index = try #require(menu.items.firstIndex { $0.title == name })
+        menu.performActionForItem(at: index)
+    }
+    let handle = try #require(plot.alertHandles.first { $0.line.rule.id == paused.id })
+    let otherBell = try #require(plot.alertHandles.first { $0.line.rule.id != paused.id && $0.line.price == threshold })
+    #expect(!handle.bell.intersects(otherBell.bell))
+    let bell = CGPoint(x: handle.bell.midX, y: handle.bell.midY)
+    plot.mouseMoved(with: try chartEvent(.mouseMoved, bell))
+    #expect(plot.toolTip?.contains("Paused") == true && NSCursor.current == .resizeUpDown)
+    try await render(view, "alert-hover")
+    let point = CGPoint(x: bell.x, y: bell.y + (fraction < 0.5 ? 39 : -39))
+    for cancel in [true, false] {
+        plot.mouseDown(with: try chartEvent(.leftMouseDown, bell))
+        plot.mouseDragged(with: try chartEvent(.leftMouseDragged, point))
+        #expect(book.rules.first == paused)
+        if cancel { plot.cancelOperation(nil) }
+        plot.mouseUp(with: try chartEvent(.leftMouseUp, point))
+        if cancel { #expect(book.rules.first == paused) }
+    }
+    try await render(view, "alert-dragged")
+    let updated = try #require(book.rules.first)
+    #expect(updated.id == paused.id && !updated.enabled && updated.threshold != paused.threshold)
+    #expect(mes.validTick(updated.threshold) && updated.repeating)
+    let moved = try #require(plot.alertHandles.first { $0.line.rule.id == paused.id })
+    let line = CGPoint(x: scale.area.midX, y: moved.y)
+    try action("Enable Alert", line)
+    #expect(book.rules.first?.id == paused.id && book.rules.first?.enabled == true)
+    try await render(view, "alert-enabled")
+    try action("Pause Alert", line)
+    try await render(view, "alert-disabled")
+    try action("Edit Alert…", line)
+    try await render(try #require(app.alertsWindow?.contentView), "alert-chart-editor")
+    app.alertsWindow?.close()
+    try action("Delete Alert…", line)
+    try await Task.sleep(for: .milliseconds(350))
+    #expect(book.rules.contains { $0.id == paused.id })
+    let sheet = try #require(app.alertsWindow?.attachedSheet)
+    let sheetView = try #require(sheet.contentView)
+    try await render(sheetView, "alert-chart-confirmation")
+    func deleteButton(_ view: NSView) -> NSButton? {
+        if let button = view as? NSButton, button.title == "Delete" { return button }
+        return view.subviews.lazy.compactMap(deleteButton).first
+    }
+    let button = try #require(deleteButton(sheetView))
+    button.performClick(nil)
+    try await Task.sleep(for: .milliseconds(300))
+    #expect(!book.rules.contains { $0.id == paused.id } && book.rules.contains { $0.threshold == threshold })
+    app.alertsWindow?.close()
     book.present(qqq, nil, true)
     let other = try #require(app.alertsWindow?.contentView)
     app.alertsWindow?.appearance = NSAppearance(named: .darkAqua)

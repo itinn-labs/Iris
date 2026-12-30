@@ -50,7 +50,7 @@ final class AlertNotifications: NSObject, UNUserNotificationCenterDelegate {
 
     static func request(for hit: AlertHit) -> UNNotificationRequest {
         let content = UNMutableNotificationContent()
-        content.title = "\(hit.rule.symbol) · \(hit.rule.condition)"
+        content.title = "\(hit.rule.symbol) · \(hit.title)"
         content.body = hit.detail
         if hit.rule.metric.usesBars {
             let time = hit.time.formatted(date: .omitted, time: .shortened)
@@ -58,6 +58,11 @@ final class AlertNotifications: NSObject, UNUserNotificationCenterDelegate {
         }
         if hit.rule.repeating { content.categoryIdentifier = "recurringAlert" }
         content.threadIdentifier = hit.rule.symbol
+        if let symbols = hit.groupSymbols {
+            content.title = "\(hit.title) · \(symbols.count) matches"
+            content.body = hit.rule.source.rawValue + " · " + symbols.prefix(6).joined(separator: ", ") +
+                (symbols.count > 6 ? "…" : "") + " · See Alerts for each candle"
+        }
         content.userInfo = ["listing": hit.rule.symbol]
         return UNNotificationRequest(identifier: hit.id.uuidString, content: content, trigger: nil)
     }

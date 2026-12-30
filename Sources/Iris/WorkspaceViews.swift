@@ -28,6 +28,7 @@ struct WorkspaceBar: View {
         let active = workspace === model.current
         return Button { model.select(workspace) } label: {
             HStack(spacing: 5) {
+                if workspace.scan != nil { Image(systemName: "tablecells").font(.caption) }
                 if workspace.overview != nil { Image(systemName: "square.grid.3x3").font(.caption) }
                 Text(workspace.name).lineLimit(1).fontWeight(active ? .semibold : .medium)
             }
@@ -122,7 +123,7 @@ struct WorkspaceBar: View {
                 .onChange(of: model.current.id, initial: true) { reader.scrollTo(model.current.id) }
                 .onChange(of: model.workspaces.map(\.id)) { reader.scrollTo(model.current.id) }
             }
-            if model.current.overview == nil {
+            if model.current.overview == nil && model.current.scan == nil {
                 Button {
                     if model.practice.visible {
                         model.portfolioMode = .readOnly
@@ -159,7 +160,7 @@ struct WorkspaceBar: View {
             .fixedSize()
             .accessibilityAddTraits(model.portfolio.expanded ? .isSelected : [])
             .iconHelp("Read-only portfolio, IBKR Paper and local Iris Paper")
-            Divider().frame(height: 17)
+            if model.current.scan == nil { Divider().frame(height: 17) }
             if let overview = model.current.overview {
                 if model.current.maximized {
                     Button { model.current.maximized = false } label: {
@@ -190,7 +191,7 @@ struct WorkspaceBar: View {
                     .accessibilityAddTraits(overview.line == line ? .isSelected : [])
                     .iconHelp(line ? "Show closing prices as lines on all tiles" : "Show candlesticks on all tiles")
                 }
-            } else {
+            } else if model.current.scan == nil {
                 Text("Layout").foregroundStyle(.secondary)
                 HStack(spacing: 2) {
                     ForEach(ChartLayout.allCases, id: \.self) { layout in

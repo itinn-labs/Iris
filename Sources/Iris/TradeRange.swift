@@ -120,7 +120,7 @@ struct AccountTradeMark {
                            stopY: trade.stop.map(y), targetY: trade.target.map(y), spacing: scale.spacing)
     }
 
-    func draw(_ cg: CGContext, dark: Bool) {
+    func draw(_ cg: CGContext, dark: Bool, highlighted: Bool = false) {
         let blue = Ink.color(dark ? 0x94bdff : 0x214ea7)
         let color = (trade.pnl ?? 0) == 0 ? blue : (trade.pnl ?? 0) > 0 ?
             Ink.color(dark ? 0x4fe0be : 0x00715f) : Ink.color(dark ? 0xff8795 : 0xc42244)
@@ -129,7 +129,7 @@ struct AccountTradeMark {
             a.x -= 5
             b.x += 5
         }
-        cg.setLineWidth(1.3)
+        cg.setLineWidth(highlighted ? 3 : 1.3)
         cg.setStrokeColor(color.cgColor)
         cg.setLineDash(phase: 0, lengths: [4, 3])
         cg.move(to: a)
@@ -137,9 +137,9 @@ struct AccountTradeMark {
         cg.strokePath()
         cg.setLineDash(phase: 0, lengths: [])
         let sign: CGFloat = trade.entry.buy ? 1 : -1
-        ChartBadges.marker(cg, at: a, sign: sign, diamond: false, color: blue, dark: dark)
+        ChartBadges.marker(cg, at: a, sign: sign, diamond: false, color: blue, dark: dark, radius: highlighted ? 7 : 5)
         guard trade.exit != nil else { return }
-        ChartBadges.marker(cg, at: b, sign: sign, diamond: true, color: color, dark: dark)
+        ChartBadges.marker(cg, at: b, sign: sign, diamond: true, color: color, dark: dark, radius: highlighted ? 7 : 5)
     }
 
     func contains(_ point: CGPoint) -> Bool {

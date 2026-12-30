@@ -209,6 +209,30 @@ Day % compares the displayed price with the previous close. Volume and the small
 
 Iris reuses active charts where possible. Opening or switching a list can load more tickers and spend MarketData.app credits, even with manual refresh. Visible lists follow your refresh schedule and reserve. Use **… → Refresh MarketData.app** for a manual update. Closing both watchlist views releases subscriptions that no chart or alert needs.
 
+### Market Scanner and Smart Watchlists
+
+In Studio, press **⌃⌘S**, open a watchlist and choose **Scan list**. Or choose **+ → Scanner**, name the tab, then follow a watchlist or select individual listings. Following a list tracks additions and removals. A custom selection stays independent. The source menu above the table lets you change either choice. A deleted source leaves the scanner empty until you select another one.
+
+Each scanner tab is a Smart Watchlist. For example, choose **Filters → Strong movers → Apply** to see tickers with a move of at least 2% in either direction and relative volume of at least 1.5×. The match count updates while you work. Turn on **Show all** to inspect excluded tickers and hover a cell for its status and conditions. A dash means the value is unavailable.
+
+- **Table** · Click a header to cycle through descending, ascending and original order. Missing values sort last. Drag a header divider to resize. In **Columns**, add or remove a metric, use the arrows to reorder it or reset the widths. Click any row to open its chart in a separate window. A trend cell opens its own interval.
+- **Trends** · Choose intervals from 5m, 15m, 30m, 1h, 4h and 1D. Compare the close with an EMA, the Hull slope with its prior value, or both. Choose the lengths. A horizontal arrow means flat or conflicting readings. The rising and falling counts require every selected interval to have enough history.
+- **Filters** · Add conditions with separate intervals and choose **All** or **Any**. The example buttons replace the draft, which takes effect on **Apply**. Every referenced input must be available, including in Any mode. Presets save the columns, widths, sort order, filters, indicator interval and trend settings. Loading a preset keeps the tab’s source and monitoring controls.
+- **Overview** · Use the grid button to follow matching tickers at the selected indicator interval. Double-click a tile or click its heading to open a chart. Switch back to the table at any time. Existing manually arranged workspaces stay independent. The sidebar and menu-bar watchlist picker also include Smart Watchlists.
+- **Alerts** · Choose new entries, changes in trend alignment, or both. A new monitor establishes a baseline. No notification fires simply because Iris refreshed, woke up or reconnected. Each scan groups simultaneous events by list and data source. **⌘2 → History** retains individual events and their chart links. Use the scanner to disable its monitoring or the global alert controls to silence delivery. The optional menu bar count combines pinned lists and counts overlapping listings once.
+- **Broker candle updates** · IBKR can revise the last price of a candle just after it closes. The scanner waits for the next bar or eight seconds, whichever comes first, before using that close in indicators and trend alerts. Live quote filters and price alerts continue immediately.
+- **Alert templates** · When creating a percentage, indicator or strategy alert, use the list button next to **Create Alert**. Review the compatible listings and confirm. These are independent rules for the current members of the watchlist. Existing active duplicates and listings on other sources are skipped.
+
+#### Reading the numbers
+
+Change and 1D % compare the latest quote with the previous close in price units and percent. The 1h change uses the nearest completed source close at or just before the start of the hour-long lookback. The 1W and 1M columns compare with five and 21 sessions back. Volume covers the available bars in the latest trading day. Relative volume compares the last completed candle with the mean of the preceding 20 candles at the chosen interval.
+
+Studies use completed extended-hours candles. The timeframe menu sets the interval for RSI 14, EMA distance, session VWAP distance, ATR 14, Hull and WaveTrend. Both distances are percentages of the indicator value. WaveTrend shows a confirmed setup on the latest completed candle. WT cross also includes crossovers outside the setup zone. The Reversals example looks for a 15m crossover in either direction with RSI outside 30–70 and a close at least 1% away from the EMA. Last setup shows the start of the most recent qualifying bar in the loaded calculation window. Forex midpoint candles have no traded volume, relative volume or VWAP. Higher intervals are derived locally and can differ from provider-native candles. A grid can show a forming candle before it qualifies for an indicator.
+
+For US stocks, the scanner closes the extended session at 20:00 New York time, or 17:00 on scheduled early closes. Overnight trades start a separate 4h candle and count toward the next trading day. A 4h candle already in progress at 04:00 continues through the premarket open. For European stocks, trades after the local exchange close remain visible intraday and leave the daily candle unchanged. If a 4h candle has missing data, Iris withholds its trend and dependent alerts until it has a complete candle.
+
+Iris samples about every two seconds while awake. It shares compatible feeds and warms longer intervals with historical data. Fresh IBKR and clearly labeled Demo readings can qualify. Quiet, stale, disconnected and delayed quotes, CSV and MarketData.app snapshots are for inspection. Live hybrid prices do not make delayed candles current. MarketData.app requests can use credits and follow the existing reserve. Monitoring cannot recover transient matches during gaps. Scanner rules never place orders.
+
 ### Alerts
 
 To follow a 2% drop in QQQ, right-click QQQ in a watchlist and choose **Add Alert**. Select **Day % → Down at least**, enter **2**, check the source and click **Create Alert**. The editor shows the corresponding price when the previous close is available. You can also use an Overview tile’s **…** menu.
@@ -216,7 +240,9 @@ To follow a 2% drop in QQQ, right-click QQQ in a watchlist and choose **Add Aler
 - **Price** triggers at or above, or at or below, a price in the listing’s currency. Right-click a candle chart or its price axis to start at that level, rounded to the instrument’s tick size.
 - **Day %** uses the percentage move from the previous close. Enter a positive magnitude for either direction. A missing previous close pauses this check.
 - **Once** stops after the first match. A fresh quote that already meets the condition can trigger immediately. **Every crossing** waits for the condition to clear before firing again. A new trading day also resets recurring percentage alerts. MES uses 5 pm Chicago time.
-- A bell marks watchlist rows with enabled alerts. Amber dashed lines show active thresholds on matching charts when Iris can calculate the level. The current price and crosshair take priority over nearby labels.
+- A bell marks watchlist rows with enabled alerts. On charts, an amber bell marks an active price or **Day %** alert. A gray crossed-out bell marks a paused, triggered or expired rule. Hover to see its status and level. The current price and crosshair take priority over nearby labels.
+- Drag a dashed line or its bell to change the level. Release inside the price pane to save, or press **Esc** to cancel. A price snaps to the nearest tick. **Day %** stays on the same side of the previous close and rounds to 0.01%. Moving a disabled rule leaves it disabled. Moving an active rule can trigger it immediately.
+- Right-click a line or bell to edit, pause, enable or delete that alert. Deletion asks for confirmation and keeps the alert history. Double-click to open the editor. When a drawing or order shares the level, use the bell. Hovering over drawings and trades also highlights the target for a right-click.
 
 #### Managing notifications
 

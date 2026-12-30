@@ -61,8 +61,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         firstLaunch = StudioModel.needsWelcome(defaults)
         model = StudioModel(defaults: defaults)
         super.init()
-        model.alerts.showPanel = { [weak self] item, price, create, origin in
-            self?.showAlerts(for: item, price: price, create: create, origin: origin)
+        model.alerts.showPanel = { [weak self] item, price, create, origin, selection in
+            self?.showAlerts(for: item, price: price, create: create, origin: origin, selection: selection)
         }
         let notifications = model.alerts.notifications
         model.alerts.openHit = { [weak self] hit in self?.showEvent(hit) }
@@ -137,16 +137,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     }
 
     private func applySettings() {
-        let (appearance, showPrice, showChange, showSymbol, unseen) = withObservationTracking {
-            (settings.appearance, settings.showPrice, settings.showChange, settings.showSymbol, model.alerts.unreadCount)
+        let (appearance, showPrice, showChange, showSymbol, unseen, matches) = withObservationTracking {
+            (settings.appearance, settings.showPrice, settings.showChange, settings.showSymbol, model.alerts.unreadCount, model.menuMatches)
         } onChange: { [weak self] in
             Task { @MainActor in self?.applySettings() }
         }
         NSApp.appearance = appearance.native
         priceUpdates?.cancel()
         guard let button = item.button else { return }
-        item.length = showPrice ? NSStatusItem.variableLength : NSStatusItem.squareLength
-        let tipBase = unseen == 0 ? "Iris" : "Iris · \(unseen) unread \(unseen == 1 ? "alert" : "alerts")"
+        item.length = showPrice || matches != nil ? NSStatusItem.variableLength : NSStatusItem.squareLength
+        let count = matches.map { "  ◈ \($0)" } ?? ""
+        let unreadTip = unseen == 0 ? "Iris" : "Iris · \(unseen) unread \(unseen == 1 ? "alert" : "alerts")"
+        let tipBase = unreadTip + (matches.map { " · \($0) scanner matches" } ?? "")
         let badge = NSImage(systemSymbolName: "bell.badge.fill", accessibilityDescription: tipBase)
         button.toolTip = tipBase
         if showPrice {
@@ -157,7 +159,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
             priceUpdates = Task { [weak self] in
                 while !Task.isCancelled, let store = self?.store {
                     let dark = button.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-                    let title = store.menuBarTitle(at: Date(), showChange: showChange, showSymbol: showSymbol, dark: dark)
+                    let title = NSMutableAttributedString(attributedString: store.menuBarTitle(at: Date(), showChange: showChange, showSymbol: showSymbol, dark: dark))
+                    if !count.isEmpty { title.append(NSAttributedString(string: count)) }
                     let tip = "\(tipBase) · \(store.instrument.symbol) · \(store.listing)"
                     if !button.attributedTitle.isEqual(to: title) || button.toolTip != tip {
                         button.attributedTitle = title
@@ -168,8 +171,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
                 }
             }
         } else {
-            button.title = ""
-            button.imagePosition = .imageOnly
+            button.title = count
+            button.imagePosition = count.isEmpty ? .imageOnly : .imageLeading
             button.image = unseen > 0 ? badge : NSImage(systemSymbolName: "chart.bar.xaxis", accessibilityDescription: "Iris")
             button.setAccessibilityLabel(tipBase)
         }
@@ -246,8 +249,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         showAlerts(for: store.instrument)
     }
 
-    private func showAlerts(for item: Instrument, price: Double? = nil, create: Bool = false, origin: MarketStore? = nil) {
-        let panel = AlertPanel(model: model, item: item, price: price, create: create, origin: origin)
+    private func showAlerts(for item: Instrument, price: Double? = nil, create: Bool = false, origin: MarketStore? = nil,
+                            selection: AlertPanel.Selection? = nil) {
+        let panel = AlertPanel(model: model, item: item, price: price, create: create, origin: origin, selection: selection)
         popover.performClose(nil)
         model.alerts.notifications.refresh()
         let window = alertsWindow ?? NSWindow(contentRect: NSRect(x: 0, y: 0, width: 458, height: 456),

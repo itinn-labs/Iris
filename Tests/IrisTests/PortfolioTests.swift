@@ -352,6 +352,13 @@ private func fill(_ time: Int, price: Double = 100, side: String = "BOT", size: 
         eventNumber: 1, clickCount: 1, pressure: 1))
     view.mouseMoved(with: hover)
     try render(view, "portfolio-matched-hover")
+    let click = try #require(NSEvent.mouseEvent(with: .rightMouseDown, location: hover.locationInWindow,
+        modifierFlags: [], timestamp: 0, windowNumber: hoverWindow.windowNumber, context: nil,
+        eventNumber: 1, clickCount: 1, pressure: 1))
+    let menu = try #require(view.menu(for: click))
+    #expect(menu.items.contains { $0.title == "Show Entry Candle" })
+    #expect(menu.items.contains { $0.title.hasPrefix("Copy Exit Price") })
+    #expect(view.orderHandles.isEmpty)
     view.mouseExited(with: hover)
     view.removeFromSuperview()
     view.account = original

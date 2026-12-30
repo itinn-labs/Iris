@@ -49,6 +49,8 @@ extension StudioModel {
 }
 
 struct AlertPanel: View {
+    enum Selection { case edit(AlertRule), delete(AlertRule) }
+    let selection: Selection?
     let model: StudioModel
     let item: Instrument
     let origin: MarketStore
@@ -64,11 +66,17 @@ struct AlertPanel: View {
         return book.rules.filter { $0.status(at: .now) == filter }
     }
 
-    init(model: StudioModel, item: Instrument, price: Double? = nil, create: Bool = false, origin: MarketStore? = nil) {
+    init(model: StudioModel, item: Instrument, price: Double? = nil, create: Bool = false,
+         origin: MarketStore? = nil, selection: Selection? = nil) {
+        self.selection = selection
         self.model = model
         self.item = item
         self.origin = origin ?? model.current.active.first { $0.store.instrument.id == item.id }?.store ?? model.store
-        _draft = State(initialValue: create ? model.newAlert(for: item, price: price) : nil)
+        if case .edit(let rule) = selection {
+            _draft = State(initialValue: rule)
+        } else {
+            _draft = State(initialValue: create ? model.newAlert(for: item, price: price) : nil)
+        }
     }
 
     var body: some View {
@@ -122,7 +130,7 @@ struct AlertPanel: View {
                                     Button { book.open(hit) } label: {
                                         HStack {
                                             VStack(alignment: .leading, spacing: 5) {
-                                                Text("\(hit.rule.symbol) · \(hit.rule.condition)").fontWeight(.semibold)
+                                                Text("\(hit.rule.symbol) · \(hit.title)").fontWeight(.semibold)
                                                 Text(hit.detail).foregroundStyle(.secondary)
                                                 HStack {
                                                     Text(hit.time, format: .dateTime.month().day().hour().minute().second())
@@ -151,6 +159,7 @@ struct AlertPanel: View {
             notificationFooter.background(Color(nsColor: .windowBackgroundColor))
         }
         .frame(width: 458, height: 456)
+        .onAppear { if case .delete(let rule) = selection { removing = rule } }
         .background(Color(nsColor: .controlBackgroundColor))
         .onChange(of: book.unread) { if history && activity == .key { book.markRead() } }
         .onChange(of: activity) { if history && activity == .key { book.markRead() } }
@@ -277,6 +286,7 @@ private struct AlertEditor: View {
     @State private var price: String
     @State private var percent: String
     @State private var saving = false
+    @State private var batch = [AlertRule]()
 
     init(model: StudioModel, item: Instrument, initial: AlertRule, origin: MarketStore, done: @escaping () -> Void) {
         self.model = model
@@ -442,6 +452,18 @@ private struct AlertEditor: View {
                           systemImage: "calendar")
                 }.menuStyle(.borderlessButton).fixedSize().help("Choose when monitoring ends")
                 Spacer()
+                if let ready, !isPrice, !model.alerts.rules.contains(where: { $0.id == initial.id }) {
+                    Menu {
+                        ForEach(model.watchlists.lists) { list in
+                            let rules = model.templateRules(ready, list: list)
+                            Button("\(list.name) · \(rules.count) of \(list.symbols.count)") { batch = rules }
+                                .disabled(rules.isEmpty)
+                        }
+                    } label: { Image(systemName: "list.bullet.rectangle").iconTarget() }
+                    .fixedSize().menuStyle(.borderlessButton)
+                    .accessibilityLabel("Apply alert to watchlist")
+                    .help("Apply this template to compatible tickers on the same source")
+                }
                 Button(!model.alerts.rules.contains(where: { $0.id == initial.id }) ? "Create Alert" : "Save & Arm") {
                     guard let ready else { return }
                     saving = true
@@ -456,5 +478,20 @@ private struct AlertEditor: View {
             }
         }
         .disabled(saving).padding(20)
+        .confirmationDialog("Create \(batch.count) alerts?", isPresented: Binding(get: { !batch.isEmpty },
+            set: { if !$0 { batch = [] } }), titleVisibility: .visible) {
+            Button("Create alerts") {
+                let rules = batch
+                saving = true
+                Task {
+                    if model.alerts.notifications.permission == .undecided { await model.alerts.notifications.enable() }
+                    for rule in rules { model.alerts.save(rule) }
+                    done()
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Only compatible listings on this source are included. Existing active matches are skipped. These independent alerts may trigger immediately. " + batch.map(\.symbol).joined(separator: ", "))
+        }
     }
 }

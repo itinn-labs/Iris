@@ -42,6 +42,7 @@ struct Dashboard: View {
     private var plot: CandlePlot { compact ? quickPlot : (windowPane ?? model.current.selected).plot }
     @State private var inspected: Candle?
     private var overview: Bool { windowPane == nil && model.current.overview != nil }
+    private var scanning: Bool { !compact && windowPane == nil && model.current.scan != nil }
     private var order: PracticeOrder? { compact || windowPane != nil ? nil : model.practiceOrder }
     @State private var adding = false
     @State private var studioHeight: CGFloat = 735
@@ -67,13 +68,23 @@ struct Dashboard: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            toolbar
+            if scanning {
+                HStack(spacing: 10) {
+                    Image(systemName: "camera.aperture").font(.title2).foregroundStyle(accent)
+                    Text("Iris Studio").font(.system(size: 14, weight: .semibold))
+                    Divider().frame(height: 20)
+                    Label("Market Scanner", systemImage: "tablecells").fontWeight(.semibold)
+                    Text("·  Closed candles  ·  Extended hours").foregroundStyle(.secondary).lineLimit(1)
+                    Spacer()
+                    sourceButton.fixedSize()
+                }.padding(.leading, 88).padding(.trailing, 20).frame(height: 54).background(chrome)
+            } else { toolbar }
             Divider()
             if !compact && windowPane == nil {
                 WorkspaceBar(model: model, accent: accent)
                 Divider()
             }
-            if compact || windowPane != nil || (!overview && model.current.layout == .single) {
+            if compact || windowPane != nil || (!scanning && !overview && model.current.layout == .single) {
                 if !compact && windowPane == nil && (model.portfolio.expanded || order != nil) && studioHeight < 640 {
                     HStack(spacing: 10) {
                         Text(store.price.map(instrument.formatPrice) ?? "—").font(.title3.bold())
@@ -91,7 +102,7 @@ struct Dashboard: View {
             if compact || windowPane != nil {
                 chart
             } else {
-                if !overview, model.practice.visible, let account = model.practice.selected {
+                if !scanning, !overview, model.practice.visible, let account = model.practice.selected {
                     QuickPaperTrade(model: model, account: account, instrument: instrument)
                         .id(account.id.uuidString + instrument.id).id(model.current.selected.id)
                         .frame(height: order == nil ? nil : 0).clipped()
@@ -104,7 +115,9 @@ struct Dashboard: View {
                             .frame(width: 304).background(chrome)
                         Divider()
                     }
-                    if let options = model.current.overview {
+                    if let scan = model.current.scan {
+                        ScannerView(model: model, tab: model.current, scan: scan, accent: accent).id(model.current.id)
+                    } else if let options = model.current.overview {
                         OverviewGrid(model: model, workspace: model.current, options: options, search: $search, settings: $settings)
                             .id(model.current.id)
                     } else {
@@ -442,7 +455,7 @@ struct Dashboard: View {
                     Circle().fill(status == "Live" ? Color.green : store.source == .offline ? .red : .orange)
                         .frame(width: 7, height: 7)
                 }
-                if overview && !compact { Text(instrument.displaySymbol).bold() }
+                if (overview || scanning) && !compact { Text(instrument.displaySymbol).bold() }
                 Text(status).fontWeight(.medium).layoutPriority(1)
                     .help(store.freshnessNote(at: context.date, timeZone: model.settings.timeZone(for: instrument)) ?? fullStatus)
                 if let date = store.midpoint?.updated ?? store.timestamp {

@@ -6,6 +6,7 @@ struct WatchlistPanel: View {
     var manage: (() -> Void)?
     private var compact: Bool { manage != nil }
     private var book: Watchlists { model.watchlists }
+    private var smart: Workspace? { model.workspaces.first { $0.drawingID == model.smartList && $0.scan != nil } }
     private var list: Watchlist { book.current }
     @Environment(\.colorScheme) private var scheme
     @State private var quotes: [WatchQuote] = []
@@ -31,7 +32,31 @@ struct WatchlistPanel: View {
         VStack(spacing: 0) {
             header
             Divider()
-            if list.symbols.isEmpty {
+            if let smart {
+                ScrollView {
+                    LazyVStack(spacing: 2) {
+                        if smart.matches.isEmpty { Text("No fresh matches").foregroundStyle(.secondary).padding() }
+                        ForEach(smart.matches) { row in
+                            Button {
+                                if model.current.scan != nil && !compact {
+                                    model.openScanChart(row.item, frame: smart.scan?.layout.frame ?? .fifteen)
+                                } else { model.chooseWatchItem(row.item) }
+                                if compact { close() }
+                            } label: {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack {
+                                        Text(row.item.displaySymbol).bold()
+                                        Text(row.status).font(.caption).foregroundStyle(.secondary)
+                                        Spacer()
+                                        Text(row.values[.price].map(row.item.formatPrice) ?? "—").monospacedDigit()
+                                    }
+                                    Text(row.reason).font(.caption).foregroundStyle(.secondary)
+                                }.foregroundStyle(Color.primary).padding(10).contentShape(Rectangle())
+                            }.help(row.reason)
+                        }
+                    }
+                }
+            } else if list.symbols.isEmpty {
                 empty
             } else {
                 columns
@@ -58,7 +83,14 @@ struct WatchlistPanel: View {
                 }
             }
             Divider()
-            if let manage {
+            if let smart {
+                Button {
+                    model.select(smart)
+                    if compact { close(); manage?() }
+                } label: {
+                    Label("Open scanner", systemImage: "tablecells").frame(maxWidth: .infinity, minHeight: 36).contentShape(Rectangle())
+                }
+            } else if let manage {
                 Button {
                     book.sidebar = true
                     close()
@@ -68,11 +100,20 @@ struct WatchlistPanel: View {
                         .frame(maxWidth: .infinity, minHeight: 38).contentShape(Rectangle())
                 }
             } else if !list.symbols.isEmpty {
-                Button { model.overviewFromWatchlist() } label: {
-                    Label("Create Overview", systemImage: "square.grid.2x2")
-                        .frame(maxWidth: .infinity, minHeight: 36).contentShape(Rectangle())
+                HStack(spacing: 0) {
+                    Button {
+                        var name = list.name + " scan", n = 2
+                        while !model.canName(name, renaming: false) { name = list.name + " scan " + String(n); n += 1 }
+                        model.createScanner(name, items: book.items, list: list.id)
+                    } label: {
+                        Label("Scan list", systemImage: "tablecells").frame(maxWidth: .infinity, minHeight: 36).contentShape(Rectangle())
+                    }.help("Create a scanner that follows this watchlist")
+                    Button { model.overviewFromWatchlist() } label: {
+                        Label("Create Overview", systemImage: "square.grid.2x2")
+                            .frame(maxWidth: .infinity, minHeight: 36).contentShape(Rectangle())
+                    }
+                    .help("Create an independent Overview with these tickers in manual order")
                 }
-                .help("Create an independent Overview with these tickers in manual order")
             }
         }
         .font(.system(size: 12, weight: .medium)).buttonStyle(.plain)
@@ -96,19 +137,29 @@ struct WatchlistPanel: View {
         HStack(spacing: 4) {
             Menu {
                 ForEach(book.lists) { entry in
-                    Button { book.select(entry.id) } label: {
-                        if entry.id == list.id { Label(entry.name, systemImage: "checkmark") }
+                    Button { model.smartList = nil; book.select(entry.id) } label: {
+                        if smart == nil && entry.id == list.id { Label(entry.name, systemImage: "checkmark") }
                         else { Text(entry.name) }
+                    }
+                }
+                let scans = model.workspaces.filter { $0.scan != nil }
+                if !scans.isEmpty {
+                    Section("Smart watchlists") {
+                        ForEach(scans) { tab in
+                            Button { model.smartList = tab.drawingID } label: {
+                                Label(tab.name, systemImage: tab === smart ? "checkmark" : "tablecells")
+                            }
+                        }
                     }
                 }
                 if !compact {
                     Divider()
-                    Button("New Watchlist…", systemImage: "plus") { editName(rename: false) }
+                    Button("New Watchlist…", systemImage: "plus") { model.smartList = nil; editName(rename: false) }
                 }
             } label: {
                 HStack(spacing: 6) {
-                    Text(list.name).font(.system(size: 13, weight: .semibold))
-                    Text("\(list.symbols.count)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    Text(smart?.name ?? list.name).font(.system(size: 13, weight: .semibold))
+                    Text("\(smart?.matches.count ?? list.symbols.count)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                     Image(systemName: "chevron.down").font(.caption2.bold())
                 }.foregroundStyle(Color.primary)
             }
@@ -119,7 +170,7 @@ struct WatchlistPanel: View {
                 Image(systemName: model.alerts.unread ? "bell.badge.fill" : "bell").iconTarget(26, 26)
             }
             .accessibilityLabel("Manage alerts").help("Manage alerts · Right-click any ticker to add an alert")
-            if !compact {
+            if !compact && smart == nil {
                 Button { adding = true } label: { Image(systemName: "plus").iconTarget(26, 26) }
                     .accessibilityLabel("Add tickers to watchlist").help("Search or add favorites")
                     .popover(isPresented: $adding) {
@@ -219,7 +270,9 @@ struct WatchlistPanel: View {
         let change = row.change.map { ($0 > 0 ? "+" : $0 < 0 ? "−" : "") + priceText(abs($0)) + "%" } ?? "—"
         let button = Button {
             if compact { close() }
-            model.chooseWatchItem(row.instrument)
+            if !compact, let scan = model.current.scan {
+                model.openScanChart(row.instrument, frame: scan.layout.frame)
+            } else { model.chooseWatchItem(row.instrument) }
         } label: {
             VStack(spacing: 4) {
                 HStack(spacing: 3) {

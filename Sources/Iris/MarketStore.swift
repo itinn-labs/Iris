@@ -215,7 +215,7 @@ final class MarketStore {
     private var bidAskChanged: Date?
     static let freshness: TimeInterval = 90
     private var feedType = 0
-    private var requested = Date()
+    private(set) var requested = Date()
     private var historyReceived = false
     private var recentHistoryDelayed = false
     private static var nextRequestID = 0
@@ -282,6 +282,7 @@ final class MarketStore {
 
     @ObservationIgnored var practiceFeed = false
     @ObservationIgnored var preload = false
+    @ObservationIgnored var scannerHistory = false
     var awaitingHistory: Bool { source == .connected && (paging.busy || (!historyReceived && historyStatus == "Waiting")) }
     @ObservationIgnored var signalOnly = false
     @ObservationIgnored var quotesOnly = false
@@ -716,7 +717,7 @@ final class MarketStore {
                     self.loadInstrument(self.instrument, active: true)
                 }
             }
-            let days = overlap ?? (builder.waveReplay && !practiceFeed ? nil : builder.days)
+            let days = scannerHistory ? 120 : overlap ?? (builder.waveReplay && !practiceFeed ? nil : builder.days)
             try broker.subscribe(id: requestID, instrument: instrument, interval: builder.source, days: days,
                                  expiry: lead.map { String($0.expiry) }, smart: smartFallback, preload: preload, quotesOnly: quotesOnly)
         } catch {
@@ -1074,6 +1075,28 @@ final class MarketStore {
             return AlertQuote(source: .demo, price: price, previous: previousClose, time: lastBarUpdate)
         default: return nil
         }
+    }
+
+    func scanSample(at now: Date, hours: [Candle]) -> ScanSample {
+        let label = status(at: now)
+        let updated = lastBarUpdate.map { (-5...Self.freshness).contains(now.timeIntervalSince($0)) } == true
+        let fresh = updated && (source == .demo || (hasFreshHistory(at: now) && (label == "Live" || label == "Streaming")))
+        let origin = fresh ? alertQuote(at: now)?.source : nil
+        // IBKR can revise the last component just after the boundary. Keep all
+        // study timeframes on the prior close until the next bar arrives. Allow
+        // a short settling period instead at session breaks without a successor.
+        var studyTime = now
+        if source == .connected, let last = series.candles.last {
+            let end = candleCloseTime(at: last.time, hours: .extended)
+            let clock = Int(now.timeIntervalSince1970)
+            if clock >= end, clock < end + 8 {
+                studyTime = Date(timeIntervalSince1970: Double(end - 1))
+            }
+        }
+        return ScanSample(item: instrument, request: requestID, source: interval, bars: series.candles,
+                          hours: hours, price: price, previous: previousClose,
+                          status: !updated && (label == "Live" || label == "Streaming") ? "Waiting for live bars" : label,
+                          origin: origin, now: studyTime)
     }
 
     func watchQuote(at now: Date) -> WatchQuote {

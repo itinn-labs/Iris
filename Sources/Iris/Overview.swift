@@ -5,24 +5,41 @@ struct WorkspaceSetup: View {
     let creating: Bool
     @Environment(\.dismiss) private var dismiss
     @State private var name = ""
-    @State private var overview = false
+    @State private var kind = 0
+    @State private var listID: UUID?
+    private var overview: Bool { kind == 1 }
+    private var scanner: Bool { kind == 2 }
+    private var linked: Watchlist? { model.watchlists.lists.first { $0.id == listID } }
+    private var selected: [Instrument] {
+        if scanner, let linked { return linked.symbols.compactMap { Instrument.find($0, names: model.settings.symbolNames) } }
+        return picks
+    }
     @State private var picks: [Instrument] = []
 
     var body: some View {
         VStack(alignment: .leading, spacing: 15) {
             Text(creating ? "New workspace" : "Add tickers to \(model.current.name)").font(.headline)
             if creating {
-                Picker("Workspace type", selection: $overview) {
-                    Text("Analysis").tag(false)
-                    Text("Overview").tag(true)
+                Picker("Workspace type", selection: $kind) {
+                    Text("Analysis").tag(0)
+                    Text("Overview").tag(1)
+                    Text("Scanner").tag(2)
                 }.labelsHidden().pickerStyle(.segmented)
                 TextField("Workspace name", text: $name).textFieldStyle(.roundedBorder)
                 if !name.isEmpty && !model.canName(name, renaming: false) {
                     Text("Choose a unique workspace name.").font(.caption).foregroundStyle(.secondary)
                 }
             }
-            if overview || !creating {
-                if creating {
+            if scanner {
+                Picker("Source", selection: $listID) {
+                    Text("Choose tickers").tag(UUID?.none)
+                    ForEach(model.watchlists.lists) { list in Text(list.name).tag(Optional(list.id)) }
+                }
+                Text("Follow a watchlist or pick individual listings. MarketData.app snapshots can use credits. Delayed prices never trigger matches.")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            if overview || !creating || (scanner && linked == nil) {
+                if creating && overview {
                     Text("Choose tickers to share a timeframe, session and indicators.")
                         .font(.callout).foregroundStyle(.secondary)
                 }
@@ -43,19 +60,20 @@ struct WorkspaceSetup: View {
                              excluded: creating ? [] : Set(model.current.panes.map { $0.store.instrument.id })) { dismiss() }
             }
             HStack {
-                if overview || !creating {
-                    Text(picks.isEmpty ? "Select at least one ticker" : "\(picks.count) selected").foregroundStyle(.secondary)
+                if overview || scanner || !creating {
+                    Text(selected.isEmpty ? "Select at least one ticker" : "\(selected.count) selected").foregroundStyle(.secondary)
                 }
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button(creating ? "Create" : "Add tickers") {
                     if !creating { model.addTickers(picks) }
+                    else if scanner { model.createScanner(name, items: selected, list: linked?.id) }
                     else if overview { model.createOverview(name, instruments: picks) }
                     else { model.nameWorkspace(name, renaming: false) }
                     dismiss()
                 }
                 .keyboardShortcut(.defaultAction)
-                .disabled((creating && !model.canName(name, renaming: false)) || ((overview || !creating) && picks.isEmpty))
+                .disabled((creating && !model.canName(name, renaming: false)) || ((overview || scanner || !creating) && selected.isEmpty))
             }
         }
         .buttonStyle(.automatic).padding(20).frame(width: 420)
