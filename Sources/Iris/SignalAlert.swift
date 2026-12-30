@@ -47,6 +47,7 @@ struct SignalAlert: Codable, Equatable {
     }
 
     func issue(for item: Instrument) -> String? {
+        if item.isForex && kind == .vwap { return "Forex midpoint candles have no traded volume for VWAP." }
         if kind.strategy {
             if !HullSimulation.supports(item, interval) { return "Strategies require MES or a US listing and a timeframe under 390 minutes." }
             if let wave = strategy.indicators.wave, !wave.supports(interval) { return "Choose a timeframe compatible with the higher-timeframe filters." }

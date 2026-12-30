@@ -342,7 +342,7 @@ private func fill(_ time: Int, price: Double = 100, side: String = "BOT", size: 
     try #require(view.accountTradeMarks.count == 2)
     let left = view.accountTradeMarks[0], right = view.accountTradeMarks[1]
     #expect(left.range.start.x < left.range.end.x && left.contains(left.range.end))
-    #expect(!left.contains(right.range.end) && view.exitHandles.isEmpty)
+    #expect(!left.contains(right.range.end) && view.orderHandles.isEmpty)
     view.configure(bars, price: nil, instrument: mes, interval: .five, compact: false, dark: true, indicators: indicators)
     try render(view, "portfolio-matched-dark")
     let hoverWindow = NSWindow(contentRect: view.frame, styleMask: .titled, backing: .buffered, defer: false)

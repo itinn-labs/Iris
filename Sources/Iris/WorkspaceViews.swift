@@ -178,7 +178,7 @@ struct WorkspaceBar: View {
                 .accessibilityAddTraits(overview.showDrawings == true ? .isSelected : [])
                 .iconHelp(overview.showDrawings == true ? "Hide saved drawings on all tiles" :
                             "Show saved drawings on matching tiles. Edit them in a chart window.")
-                ChartHoursMenu(store: model.store, compact: true)
+                ChartHoursMenu(store: model.current.overviewControls, compact: true)
                 ForEach([false, true], id: \.self) { line in
                     Button { model.updateOverview(line: line) } label: {
                         Image(systemName: line ? "chart.xyaxis.line" : "chart.bar.xaxis")
@@ -252,7 +252,7 @@ struct TickerLinkButton: View {
     var body: some View {
         let group = pane.linkGroup
         let tint = color(group)
-        let chart = "\(pane.store.instrument.symbol) \(pane.store.interval.rawValue)"
+        let chart = "\(pane.store.instrument.displaySymbol) \(pane.store.interval.rawValue)"
         Button { choosing.toggle() } label: {
             Label {
                 Text(group?.rawValue ?? "Link ticker").font(.system(size: 12, weight: .medium))
@@ -283,7 +283,7 @@ struct TickerLinkButton: View {
         let selected = pane.linkGroup == group
         let tint = color(group)
         let symbol = group.flatMap { model.current.instrument(for: $0) }.map {
-            $0.market == nil ? $0.symbol : "\($0.symbol) · \($0.venue)"
+            $0.market == nil ? $0.displaySymbol : "\($0.symbol) · \($0.venue)"
         }
         return Button {
             model.setLinkGroup(group, for: pane)
@@ -334,6 +334,7 @@ struct ChartTile: View {
                   timeline: model.current.syncEnabled ? model.current.timeline : nil,
                   candleEnd: { [weak store] in store?.candleCloseTime(at: $0) ?? $0 },
                   alerts: model.alertLayer(for: store),
+                  limitOrder: model.limitAction(for: pane),
                   drawings: model.drawingLayer(store.instrument), account: model.accountOverlay(for: store.instrument),
                   practice: model.practice, paperChart: PaperChart(session: model.paper, store: store))
                 .priceCountdown(store: store, enabled: model.settings.countdown.onAxis)
@@ -354,7 +355,7 @@ struct ChartTile: View {
         HStack(spacing: 6) {
             Button { model.focus(index); search = true } label: {
                 HStack(spacing: 4) {
-                    Text(store.instrument.symbol).bold().fixedSize()
+                    Text(store.instrument.displaySymbol).bold().fixedSize()
                     if store.instrument.market != nil {
                         Text(store.listing).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                     }
@@ -369,19 +370,19 @@ struct ChartTile: View {
             if model.settings.countdown.inHeader { CandleCountdown(store: store).fixedSize() }
             ViewThatFits(in: .horizontal) {
                 if let bar = inspected {
-                    Text("O \(priceText(bar.open))  H \(priceText(bar.high))  L \(priceText(bar.low))  C \(priceText(bar.close))")
+                    Text("O \(store.instrument.formatPrice(bar.open))  H \(store.instrument.formatPrice(bar.high))  L \(store.instrument.formatPrice(bar.low))  C \(store.instrument.formatPrice(bar.close))")
                         .font(.system(size: 11)).fixedSize()
                 }
                 if let price = store.price {
                     HStack(spacing: 6) {
-                        Text(priceText(price)).fontWeight(.semibold)
+                        Text(store.instrument.formatPrice(price)).fontWeight(.semibold)
                         if let base = store.previousClose, base > 0 {
                             let change = (price - base) / base * 100
                             Text("\(change > 0 ? "+" : change < 0 ? "−" : "")\(priceText(abs(change)))%")
                                 .foregroundStyle(Ink.movement(change, dark: scheme == .dark))
                         }
                     }.fixedSize()
-                    Text(priceText(price)).fixedSize()
+                    Text(store.instrument.formatPrice(price)).fixedSize()
                 }
                 Color.clear.frame(width: 0)
             }

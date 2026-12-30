@@ -32,6 +32,8 @@ type query struct {
 	CompareTo  int64
 	OlderFor   int64
 	Before     int64
+	Replay     string
+	Ticks      bool
 	Expiry     string
 	Extended   bool
 	Preload    bool
@@ -48,6 +50,22 @@ var europeanVenues = map[string]struct{ currency, zone string }{
 	"BM": {"EUR", "Europe/Madrid"}, "BVL": {"EUR", "Europe/Lisbon"},
 	"HEX": {"EUR", "Europe/Helsinki"}, "VSE": {"EUR", "Europe/Vienna"},
 	"EBS": {"CHF", "Europe/Zurich"},
+}
+
+// The compact symbol is also the persistent chart ID. Never send these as stocks.
+func majorPair(symbol string) bool {
+	switch symbol {
+	case "EURUSD", "GBPUSD", "USDJPY", "USDCHF", "USDCAD", "AUDUSD", "NZDUSD":
+		return true
+	}
+	return false
+}
+
+func (p *chart) historyType() string {
+	if p.contract.SecType == "CASH" {
+		return "MIDPOINT"
+	}
+	return "TRADES"
 }
 
 var sizes = map[string][2]string{
@@ -167,6 +185,8 @@ func (f *feed) subscribe(q query) {
 				if !old.completed {
 					f.client.CancelHistoricalData(q.ID*10 + snapshot)
 				}
+			} else if old.Ticks {
+				// Historical ticks are one-shot. Removing the page discards late callbacks.
 			} else if old.CompareTo != 0 || old.OlderFor != 0 {
 				f.client.CancelHistoricalData(q.ID*10 + snapshot)
 			} else {
@@ -188,6 +208,10 @@ func (f *feed) subscribe(q query) {
 		}
 		// Keep the chart's route and interval. Only MES can page a different expiry.
 		p.contract, p.zone, p.active = parent.contract, parent.zone, true
+		if q.Replay != "" {
+			f.exitHistory(p)
+			return
+		}
 		duration := pageDuration[parent.Interval]
 		if q.Expiry != "" {
 			expiry, err := time.Parse("200601", q.Expiry)
@@ -212,11 +236,12 @@ func (f *feed) subscribe(q query) {
 		f.charts[q.ID] = p
 		end := time.Unix(q.Before, 0).UTC().Format("20060102-15:04:05")
 		f.client.ReqHistoricalData(q.ID*10+snapshot, p.contract, end, duration,
-			sizes[parent.Interval][1], "TRADES", false, 2, false, nil)
+			sizes[parent.Interval][1], p.historyType(), false, 2, false, nil)
 		return
 	}
 	venue, european := europeanVenues[q.Exchange]
-	if q.Exchange != "" && (!european || q.Expiry != "" || q.CompareTo != 0) {
+	fx := q.Exchange == "IDEALPRO" && majorPair(q.Symbol) && !q.Smart
+	if (q.Exchange == "" && majorPair(q.Symbol)) || (q.Exchange != "" && ((!european && !fx) || q.Expiry != "" || q.CompareTo != 0)) {
 		f.send(event{ID: q.ID, Kind: "contractError", Detail: "Unsupported listing or comparison"})
 		return
 	}
@@ -254,8 +279,12 @@ func (f *feed) subscribe(q query) {
 		p.zone, _ = time.LoadLocation("America/Chicago")
 		f.client.ReqContractDetails(q.ID*10+lookup, c)
 	} else {
-		c.SecType, c.Exchange = "STK", "SMART"
 		zone := "America/New_York"
+		c.SecType, c.Exchange = "STK", "SMART"
+		if fx {
+			c.Symbol, c.Currency = q.Symbol[:3], q.Symbol[3:]
+			c.SecType, c.Exchange = "CASH", "IDEALPRO"
+		}
 		if european {
 			c.Exchange, c.Currency, zone = q.Exchange, venue.currency, venue.zone
 			if q.Smart {
@@ -264,6 +293,10 @@ func (f *feed) subscribe(q query) {
 		}
 		p.zone, _ = time.LoadLocation(zone)
 		p.contract = c
+		if fx && !q.Preload {
+			// Optional session calendar. Quotes and history never wait for it.
+			f.client.ReqContractDetails(q.ID*10+lookup, c)
+		}
 		f.start(p)
 	}
 }
@@ -276,6 +309,13 @@ func (f *feed) ContractDetails(id int64, details *ib.ContractDetails) {
 		return
 	}
 	c := details.Contract
+	if p.Exchange == "IDEALPRO" {
+		if c.SecType == "CASH" && c.Symbol+c.Currency == p.Symbol &&
+			(details.TimeZoneID == "US/Eastern" || details.TimeZoneID == "America/New_York") {
+			f.send(event{ID: p.ID, Kind: "fxHours", Detail: details.TradingHours})
+		}
+		return
+	}
 	expiry := c.LastTradeDateOrContractMonth
 	if c.SecType != "FUT" || c.TradingClass != "MES" || len(expiry) != 8 {
 		return
@@ -298,7 +338,7 @@ func (f *feed) ContractDetailsEnd(id int64) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	p := f.charts[id/10]
-	if p == nil || id%10 != lookup {
+	if p == nil || id%10 != lookup || p.Exchange == "IDEALPRO" {
 		return
 	}
 	if p.contract == nil {
@@ -347,7 +387,7 @@ func (f *feed) requestBars(p *chart, kind int64) {
 	if p.Days > 0 && p.Days <= 120 {
 		size[0] = fmt.Sprintf("%d D", p.Days)
 	}
-	f.client.ReqHistoricalData(p.ID*10+kind, p.contract, "", size[0], size[1], "TRADES", false, 2, kind == history, nil)
+	f.client.ReqHistoricalData(p.ID*10+kind, p.contract, "", size[0], size[1], p.historyType(), false, 2, kind == history, nil)
 }
 
 func barOf(bar *ib.Bar, zone *time.Location) (candle, bool) {
@@ -449,6 +489,28 @@ func (f *feed) TickSize(id, kind int64, size ib.Decimal) {
 }
 
 func (f *feed) TickPrice(id, kind int64, price float64, _ ib.TickAttrib) {
+	if kind == ib.BID || kind == ib.ASK || kind == ib.DELAYED_BID || kind == ib.DELAYED_ASK {
+		f.mu.Lock()
+		p := f.charts[id/10]
+		fx := id%10 == quote && p != nil && p.active && p.Exchange == "IDEALPRO"
+		f.mu.Unlock()
+		if fx {
+			side := "fxBid"
+			if kind == ib.ASK || kind == ib.DELAYED_ASK {
+				side = "fxAsk"
+			}
+			// A withdrawn side invalidates the midpoint until a new quote arrives.
+			if price <= 0 || number(price) == nil {
+				price = 0
+			}
+			e := event{ID: id / 10, Kind: side, Value: price}
+			if kind == ib.DELAYED_BID || kind == ib.DELAYED_ASK {
+				e.Detail = "delayed"
+			}
+			f.send(e)
+			return
+		}
+	}
 	if price <= 0 || number(price) == nil {
 		return
 	}
@@ -535,6 +597,12 @@ func (f *feed) Error(id, _ int64, code int64, message, _ string) {
 	} else if id%10 == symbols {
 		kind = "symbolError"
 	} else if id%10 == lookup {
+		f.mu.Lock()
+		p := f.charts[id/10]
+		f.mu.Unlock()
+		if p != nil && p.Exchange == "IDEALPRO" {
+			return // Optional calendar failure cannot invalidate live FX data.
+		}
 		kind = "contractError"
 	}
 	f.send(event{ID: id / 10, Kind: kind, Detail: fmt.Sprintf("IBKR %d", code)})

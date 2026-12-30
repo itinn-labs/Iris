@@ -51,6 +51,7 @@ struct PaperTicket: Encodable, Equatable {
     }
 
     func problem(for instrument: Instrument, bracket: Bool, maximum: Double?) -> String? {
+        if instrument.isForex { return "Use Iris Paper to simulate Forex. IBKR Paper does not support currency pairs in Iris." }
         guard (1...1_000_000).contains(quantity), Double(quantity) <= (maximum ?? .infinity) else {
             return "Enter a whole quantity within the available size."
         }

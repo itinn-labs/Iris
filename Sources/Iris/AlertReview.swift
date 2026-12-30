@@ -7,7 +7,7 @@ extension AlertHit {
         if let candleStart { return candleStart }
         let stamp = Int(time.timeIntervalSince1970) - (rule.metric.usesBars ? 1 : 0)
         if interval.isIntraday { return stamp }
-        return interval.calendarStart(stamp, zone: item.zone, cmeSession: item.isFuture && rule.source != .demo)
+        return interval.calendarStart(stamp + (item.isForex ? item.tradingDayShift : 0), zone: item.zone, cmeSession: item.isFuture && rule.source != .demo)
     }
 
     func candle(in bars: [Candle], item: Instrument) -> Int? {
@@ -57,7 +57,7 @@ struct AlertReview: View {
                     .environment(\.timeZone, zone)
                 Spacer()
                 if let bar = inspected {
-                    Text("O \(priceText(bar.open))  H \(priceText(bar.high))  L \(priceText(bar.low))  C \(priceText(bar.close))")
+                    Text("O \(item.formatPrice(bar.open))  H \(item.formatPrice(bar.high))  L \(item.formatPrice(bar.low))  C \(item.formatPrice(bar.close))")
                         .monospacedDigit()
                 } else {
                     Text(hit.rule.source == .midpoint ? "Midpoint trigger · Delayed candles" : "Alert review · \(hit.interval.rawValue)")

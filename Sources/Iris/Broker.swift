@@ -97,7 +97,7 @@ final class Broker {
             let preload: Bool
             let quotesOnly: Bool
         }
-        let query = Request(id: id, symbol: instrument.symbol, exchange: instrument.market?.rawValue, smart: smart,
+        let query = Request(id: id, symbol: instrument.symbol, exchange: instrument.isForex ? "IDEALPRO" : instrument.market?.rawValue, smart: smart,
                             interval: interval.rawValue, days: days,
                             compareTo: compareTo, before: before, expiry: expiry, extended: extended, preload: preload, quotesOnly: quotesOnly)
         try send(query)
@@ -122,7 +122,7 @@ final class Broker {
     func historySource(parent: Int, instrument: Instrument, contract: String, interval: Interval,
                        smart: Bool, cache: HistoryCache) -> HistorySource {
         // A separate namespace keeps old single-expiry pages out of the continuous series.
-        let key = HistorySource.Key(provider: "ibkr-trades", listing: instrument.id + (smart ? "@SMART" : ""),
+        let key = HistorySource.Key(provider: instrument.isForex ? "ibkr-idealpro-midpoint" : "ibkr-trades", listing: instrument.id + (smart ? "@SMART" : ""),
                                     contract: instrument.isFuture ? "MES-CME-lead-raw-v1" : contract, interval: interval)
         return HistorySource(key: key) { [weak self] first in
             guard let self else { throw CancellationError() }
@@ -138,20 +138,31 @@ final class Broker {
         }
     }
 
-    private func older(parent: Int, before: Int, days: Int?, expiry: String? = nil) async throws -> [Candle] {
+    func exitHistory(parent: Int, side: String, stamp: Int, days: Int?) async throws -> [Candle] {
+        guard role == .readOnly else { throw CancellationError() }
+        return try await older(parent: parent, before: stamp, days: days, replay: side)
+    }
+
+    private func older(parent: Int, before: Int, days: Int?, expiry: String? = nil, replay: String? = nil) async throws -> [Candle] {
         // Share the request rate across all charts on this connection.
         while ContinuousClock.now < nextPage { try await Task.sleep(until: nextPage, clock: .continuous) }
         try Task.checkCancellation()
-        struct Page: Encodable { let id: Int; let olderFor: Int; let before: Int; let days: Int?; let expiry: String? }
+        struct Page: Encodable {
+            let id, olderFor, before: Int
+            let days: Int?
+            let expiry, replay: String?
+            let ticks: Bool
+        }
         let id = MarketStore.allocateID()
         let (stream, continuation) = AsyncStream<BrokerEvent>.makeStream()
         pages[id] = continuation
         let timeout = Task {
-            try await Task.sleep(for: .seconds(expiry == nil ? 60 : 120))
+            try await Task.sleep(for: .seconds(replay != nil ? 12 : (expiry == nil ? 60 : 120)))
             continuation.finish()
         }
         defer { timeout.cancel(); pages[id] = nil; continuation.finish() }
-        try send(Page(id: id, olderFor: parent, before: before, days: days, expiry: expiry))
+        try send(Page(id: id, olderFor: parent, before: before, days: days, expiry: expiry, replay: replay,
+                      ticks: replay != nil && days == nil))
         nextPage = .now + .milliseconds(500)
         for await event in stream {
             if event.kind == "olderError" { throw HistoryError(message: event.detail ?? "History unavailable") }

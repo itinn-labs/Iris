@@ -68,7 +68,7 @@ struct DrawingPanel: View {
         let items = book.drawings(for: instrument.id, in: workspace)
         VStack(alignment: .leading, spacing: 11) {
             HStack {
-                Text("Draw on \(instrument.symbol)").font(.headline)
+                Text("Draw on \(instrument.displaySymbol)").font(.headline)
                 Spacer()
                 Button { book.history.undo() } label: { Image(systemName: "arrow.uturn.backward").iconTarget() }
                     .accessibilityLabel("Undo drawing").help("Undo drawing (⌘Z)").disabled(!book.history.canUndo)
@@ -76,7 +76,7 @@ struct DrawingPanel: View {
                     .accessibilityLabel("Redo drawing").help("Redo drawing (⇧⌘Z)").disabled(!book.history.canRedo)
                 Button("Done", action: close).buttonStyle(.bordered).controlSize(.small)
             }
-            ScopePicker(global: $drawing.global, symbol: instrument.symbol)
+            ScopePicker(global: $drawing.global, symbol: instrument.displaySymbol)
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: 4), spacing: 5) {
                 tile(.level, "Level")
                 tile(.ray, "Ray")
@@ -102,6 +102,7 @@ struct DrawingPanel: View {
                         .background(Color.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 7))
                         .contentShape(Rectangle())
                     }
+                    .disabled(instrument.isForex)
                     .accessibilityLabel(tool.rawValue)
                     .help("Drag from entry to stop. Adjust the target or double-click to size the plan.")
                 }
@@ -182,7 +183,7 @@ struct DrawingPanel: View {
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer(minLength: 0)
-                    if item.isLevel { Text(priceText(item.start.price)).font(.caption).monospacedDigit() }
+                    if item.isLevel { Text(instrument.formatPrice(item.start.price)).font(.caption).monospacedDigit() }
                 }
                 .contentShape(Rectangle())
             }
@@ -236,7 +237,7 @@ struct DrawingEditor: View {
                 HStack {
                     Text("Price")
                     Spacer()
-                    TextField("Price", value: $item.start.price, format: .number.grouping(.never).precision(.fractionLength(2)))
+                    TextField("Price", value: $item.start.price, format: .number.grouping(.never).precision(.fractionLength(instrument.decimals)))
                         .monospacedDigit().textFieldStyle(.roundedBorder).frame(width: 120)
                     Stepper("Price", value: $item.start.price, step: instrument.tick).labelsHidden()
                 }

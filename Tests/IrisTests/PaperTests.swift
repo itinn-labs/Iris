@@ -273,7 +273,7 @@ private func exitOrder(_ type: String, _ price: Double, id: Int, filled: Double 
         try bitmap.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path).appending(path: name + ".png"))
     }
     func drag(_ kind: ChartExit, to price: Double, line: Bool = false) throws {
-        let h = try #require(chart.exitHandles.first { $0.exit == kind })
+        let h = try #require(chart.orderHandles.first { if case .exit(_, kind) = $0.level { return true }; return false })
         let rect = line ? h.line : h.badge
         try #require(!rect.isNull)
         let scale = try #require(chart.drawing.scale)
@@ -290,7 +290,7 @@ private func exitOrder(_ type: String, _ price: Double, id: Int, filled: Double 
     }
     try await Task.sleep(for: .milliseconds(300))
     try render(chart, "paper-chart-add")
-    #expect(chart.account.holdings.count == 1 && chart.account.holdings.first?.paper == true && chart.exitHandles.count == 2)
+    #expect(chart.account.holdings.count == 1 && chart.account.holdings.first?.paper == true && chart.orderHandles.count == 2)
     try drag(.target, to: 106)
     try await Task.sleep(for: .milliseconds(400))
     let add = try #require(sent.last)
@@ -307,7 +307,7 @@ private func exitOrder(_ type: String, _ price: Double, id: Int, filled: Double 
     snapshot([exitOrder("STP", 96, id: 6), exitOrder("LMT", 106, id: 7)])
     try await Task.sleep(for: .milliseconds(200))
     try render(chart, "paper-chart-active")
-    #expect(chart.exitHandles.count == 2)
+    #expect(chart.orderHandles.count == 2)
     try drag(.stop, to: 98, line: true)
     try await Task.sleep(for: .milliseconds(350))
     let modify = try #require(sent.last)

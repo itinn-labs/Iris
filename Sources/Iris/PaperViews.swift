@@ -63,7 +63,7 @@ struct PaperBar: View {
                 Button("Lock") { paper.lock() }
                 Button("Order · \(model.store.instrument.symbol)", action: trade)
                     .buttonStyle(.borderedProminent)
-                    .disabled(model.store.source != .connected || model.current.overview != nil)
+                    .disabled(model.store.instrument.isForex || model.store.source != .connected || model.current.overview != nil)
                     .help("Use the selected connected Studio chart to open a manual paper ticket.")
             } else {
                 Button("Unlock paper…") { unlocking = true }

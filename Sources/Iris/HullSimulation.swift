@@ -266,7 +266,7 @@ struct HullSimulation {
     }
 
     static func supports(_ instrument: Instrument, _ interval: Interval) -> Bool {
-        instrument.market == nil && interval.minutes < 390
+        !instrument.isForex && instrument.market == nil && interval.minutes < 390
     }
 
     static func turn(previous: Double, pivot: Double, current: Double) -> Side? {

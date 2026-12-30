@@ -85,7 +85,10 @@ struct ChartDrawing: Identifiable, Codable, Equatable {
         let sign = change > 0 ? "+" : ""
         let percent = start.price == 0 ? "—" : sign + priceText(100 * change / abs(start.price)) + "%"
         var move = "\(sign)\(priceText(change)) pt  (\(percent))"
-        if let multiplier = instrument.contractDollarsPerPoint {
+        if instrument.isForex {
+            let pips = String(format: "%+.1f", change / instrument.pip)
+            move = "\(pips) pips   ·   \(sign)\(instrument.formatPrice(change))  (\(percent))"
+        } else if let multiplier = instrument.contractDollarsPerPoint {
             let prefix = change < 0 ? "-" : sign
             move += "   ·   \(prefix)$\(priceText(abs(change) * multiplier)) / contract"
         }

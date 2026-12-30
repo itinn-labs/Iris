@@ -11,11 +11,37 @@ extension StudioModel {
     }
 }
 
+struct PracticeLimitField: View {
+    let plot: CandlePlot?
+    @Binding var text: String
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        TextField("Limit price", text: $text)
+            .focused($focused)
+            .help(plot == nil ? "Enter the limit price" : "Type a price or click the chart or price axis to pick a limit.")
+            .onChange(of: focused) {
+                if focused { plot?.drawing.cancel() }
+                plot?.limitField = focused ? $text : nil
+            }
+            .onSubmit { focused = false }
+            .onExitCommand { focused = false }
+            .onDisappear { plot?.limitField = nil }
+    }
+}
+
 struct QuickPaperTrade: View {
     let model: StudioModel
     let account: PracticeAccount
     let instrument: Instrument
-    @State private var quantity = "1"
+    @State private var quantity: String
+
+    init(model: StudioModel, account: PracticeAccount, instrument: Instrument) {
+        self.model = model
+        self.account = account
+        self.instrument = instrument
+        _quantity = State(initialValue: instrument.isForex ? "1000" : "1")
+    }
     @State private var limit = ""
     @State private var useLimit = false
     @State private var message = ""
@@ -25,8 +51,9 @@ struct QuickPaperTrade: View {
     private var price: Double? { useLimit ? Double(limit) ?? -1 : nil }
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 1)) { tick in
-            let quote = model.store.practiceQuote(at: tick.date)
+        TimelineView(.periodic(from: .now, by: 1)) { _ in
+            // A quote can redraw the view between ticks, after the timeline's scheduled date.
+            let quote = model.store.practiceQuote(at: .now)
             let blocked = blockReason(quote)
             HStack(spacing: 6) {
                 Text("Iris Paper").foregroundStyle(.tint).bold().fixedSize()
@@ -34,15 +61,15 @@ struct QuickPaperTrade: View {
                     ForEach(model.practice.accounts) { row in Text(row.name).tag(row.id) }
                 }.labelsHidden().frame(minWidth: 80, idealWidth: 105, maxWidth: useLimit ? 100 : 130).help(account.name)
                 Divider().frame(height: 17)
-                Text(instrument.symbol).bold().fixedSize()
+                Text(instrument.displaySymbol).bold().fixedSize()
                 Picker("Order", selection: $useLimit) {
                     Text("Market").tag(false)
                     Text("Limit").tag(true)
                 }.labelsHidden().pickerStyle(.segmented).fixedSize()
                 if useLimit {
-                    TextField("Limit price", text: $limit).frame(width: 78)
+                    PracticeLimitField(plot: model.current.selected.plot, text: $limit).frame(width: 84)
                 }
-                Text("Qty").foregroundStyle(.secondary)
+                Text(instrument.isForex ? "Units" : "Qty").foregroundStyle(.secondary)
                 TextField("Quantity", text: $quantity).frame(width: 50)
                 Button {
                     if unlocked { model.practice.quickUnlocked = false }
@@ -69,7 +96,8 @@ struct QuickPaperTrade: View {
                     button(buy: false)
                     button(buy: true)
                 }.disabled(!unlocked || blocked != nil)
-                let status = !unlocked ? "Locked" : blocked ?? (message.isEmpty ? "Last  " + (quote.map { priceText($0.price) } ?? "—") : message)
+                let market = quote.map { $0.displayPrices } ?? "—"
+                let status = !unlocked ? "Locked" : blocked ?? (message.isEmpty ? market : message)
                 Text(status).foregroundStyle(.secondary).help(status).truncationMode(.tail).layoutPriority(-1)
                 Spacer(minLength: 0)
             }.padding(.horizontal, 16).frame(height: 36)
@@ -88,10 +116,13 @@ struct QuickPaperTrade: View {
             if let expiry = order.expiry, expiry != MESRoll(at: Int(Date.now.timeIntervalSince1970)).expiry {
                 return "Rolled · Clear limit in Positions"
             }
-            return order.rejection ?? "Limit \(priceText(order.price)) · See Positions"
+            return order.rejection ?? "Limit \(instrument.formatPrice(order.price)) · See Positions"
         }
-        guard account.currency == instrument.currency else { return "Requires \(instrument.currency)" }
+        guard instrument.isForex || account.currency == instrument.currency else { return "Requires \(instrument.currency)" }
         guard let quote, quote.source == account.source else { return "Needs fresh " + account.source.rawValue.lowercased() }
+        if model.practice.usdRate(instrument, account: account, now: Int(Date.now.timeIntervalSince1970)) == nil {
+            return PracticeAccount.Failure.conversion.rawValue
+        }
         if size == 0 { return "Check quantity" }
         if let price, !instrument.validTick(price) { return "Enter limit · tick " + String(instrument.tick) }
         return nil
@@ -102,7 +133,7 @@ struct QuickPaperTrade: View {
             do {
                 try model.quickTrade(account: account, instrument: instrument, size: buy ? size : -size, limit: price, now: .now)
                 if let updated = model.practice.selected, updated.fills.count > account.fills.count, let fill = updated.fills.last {
-                    message = "Last fill  \(buy ? "+" : "-")\(size) @ \(priceText(fill.price))"
+                    message = "Last fill  \(buy ? "+" : "-")\(size) @ \(instrument.formatPrice(fill.price))"
                 }
             } catch let error as PracticeAccount.Failure { message = error.rawValue }
             catch { message = "Couldn’t save order" }

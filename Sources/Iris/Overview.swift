@@ -174,7 +174,7 @@ private struct OverviewTile<Reorder: Gesture>: View {
             HStack(spacing: 2) {
                 Button { select(); search = true } label: {
                     HStack(spacing: 4) {
-                        Text(symbol.symbol).fontWeight(.bold)
+                        Text(symbol.displaySymbol).fontWeight(.bold)
                         Image(systemName: "chevron.down").font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
                     }
                     .frame(minHeight: 26).contentShape(Rectangle())
@@ -215,7 +215,9 @@ private struct OverviewTile<Reorder: Gesture>: View {
                       }, overview: options, timeline: options.sync == true ? workspace.timeline : nil,
                       candleEnd: { [weak store] in store?.candleCloseTime(at: $0) ?? $0 },
                       alerts: model.alertLayer(for: store),
-                      drawings: options.showDrawings == true ? model.drawingLayer(symbol, editable: false) : nil)
+                      limitOrder: model.limitAction(for: pane),
+                      drawings: options.showDrawings == true ? model.drawingLayer(symbol, editable: false) : nil,
+                      account: model.accountOverlay(for: symbol, limitsOnly: true), practice: model.practice)
                     .priceCountdown(store: store, enabled: model.settings.countdown.onAxis)
                 if store.chartBars.displayed.isEmpty {
                     TimelineView(.periodic(from: .now, by: 5)) { context in
@@ -238,7 +240,7 @@ private struct OverviewTile<Reorder: Gesture>: View {
             .padding(.leading, 7).padding(.trailing, 3).padding(.bottom, 2)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("\(symbol.symbol) \(store.interval.rawValue) chart")
-            .accessibilityValue(store.price.map(priceText) ?? store.status(at: .now))
+            .accessibilityValue(store.price.map(symbol.formatPrice) ?? store.status(at: .now))
             .accessibilityHint("Toggle between one chart and the full Overview")
             .accessibilityAction { select(); workspace.maximized.toggle() }
         }
@@ -253,9 +255,9 @@ private struct OverviewTile<Reorder: Gesture>: View {
     }
 
     private var quote: some View {
-        let prefix = symbol.currency == "USD" ? "" : symbol.currency == "EUR" ? "€" : "\(symbol.currency) "
+        let prefix = symbol.isForex || symbol.currency == "USD" ? "" : symbol.currency == "EUR" ? "€" : "\(symbol.currency) "
         return HStack(spacing: 6) {
-            Text(store.price.map { prefix + priceText($0) } ?? "—").fontWeight(.medium)
+            Text(store.price.map { prefix + symbol.formatPrice($0) } ?? "—").fontWeight(.medium)
             if let price = store.price, let base = store.previousClose, base > 0 {
                 let delta = (price / base - 1) * 100
                 Text((delta > 0 ? "+" : delta < 0 ? "−" : "") + priceText(abs(delta)) + "%")
@@ -277,6 +279,9 @@ private struct OverviewTile<Reorder: Gesture>: View {
                     if let midpoint = store.midpoint {
                         Text("MID").font(.system(size: 9, weight: .bold))
                             .foregroundStyle(midpoint.status(at: context.date) == "Live mid" && store.candleRefreshError == nil ? Color.green : .orange)
+                    } else if symbol.isForex && store.source == .connected {
+                        Text("MID").font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(warning ? Color.orange : Color.green)
                     } else if value == "Quiet" || value == "Quiet · No new bars" {
                         Image(systemName: "clock").foregroundStyle(.secondary)
                     } else if warning {
@@ -286,7 +291,7 @@ private struct OverviewTile<Reorder: Gesture>: View {
                         Circle().fill(store.source == .demo ? Color.secondary : Color.green).frame(width: 6, height: 6)
                     }
                 }
-                .iconTarget(store.midpoint == nil ? 16 : 24, 26)
+                .iconTarget(store.midpoint == nil && !symbol.isForex ? 16 : 24, 26)
             }
             .buttonStyle(.plain).help("\(symbol.symbol) · \(value) · \(store.history(at: context.date))" + (note.map { "\n\($0)" } ?? ""))
             .accessibilityLabel("\(symbol.symbol) · \(value)" + (note.map { ". \($0)" } ?? ""))

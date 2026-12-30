@@ -28,6 +28,7 @@ struct TradingPeriods {
         }
 
         func label(for instrument: Instrument, short: Bool = false) -> String {
+            if instrument.isForex { return short ? "FX" : "Forex" }
             if self == .regular, let market = instrument.market { return short ? "Reg" : market.name }
             return short ? shortName : rawValue
         }
@@ -79,15 +80,15 @@ struct TradingPeriods {
         var weekend = false
         var minuteOffset = 0
         for (i, bar) in bars.enumerated() {
-            if !instrument.isFuture || bar.time / 3600 != hour {
+            if instrument.tradingDayShift == 0 || bar.time / 3600 != hour {
                 hour = bar.time / 3600
                 let time = Date(timeIntervalSince1970: Double(bar.time))
                 // Sunday evening belongs to Monday's trading week. Daily bars already carry their trading date.
-                let nextDay = interval.isIntraday && instrument.isFuture && exchange.component(.hour, from: time) >= 17
+                let nextDay = interval.isIntraday && instrument.tradingDayShift > 0 && exchange.component(.hour, from: time) >= instrument.sessionEndHour
                 let tradingDate = nextDay ? exchange.date(byAdding: .day, value: 1, to: time)! : time
                 date = grouped ? exchange.dateInterval(of: period, for: tradingDate)!.start
                                : exchange.startOfDay(for: tradingDate)
-                if !grouped {
+                if !grouped && !instrument.isForex {
                     let parts = sessionClock.dateComponents([.weekday, .hour, .minute], from: time)
                     weekend = parts.weekday == 1 || parts.weekday == 7
                     minuteOffset = parts.hour! * 60 + parts.minute! - bar.time / 60
@@ -104,6 +105,14 @@ struct TradingPeriods {
                 if bar.low < bars[periods[p].low].low { periods[p].low = i }
             }
             guard !grouped else { continue }
+            if instrument.isForex {
+                if periods.last?.first == i {
+                    spans.append(Span(session: .regular, start: Double(i) - 0.5, end: Double(i) + 0.5))
+                } else {
+                    spans[spans.count - 1].end = Double(i) + 0.5
+                }
+                continue
+            }
             let minute = bar.time / 60 + minuteOffset
             let duration = max(1, ((bar.coveredUntil ?? (bar.time + interval.seconds)) - bar.time) / 60)
             // A 09:00 hourly candle straddles the 09:30 cash open. Split its shading, not its OHLC.

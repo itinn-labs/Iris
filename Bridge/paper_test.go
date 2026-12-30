@@ -31,6 +31,9 @@ func TestPaperRejectsWrongAccounts(t *testing.T) {
 }
 
 func TestPaperValidation(t *testing.T) {
+	if (ticket{Symbol: "EURUSD"}).request() != nil || (ticket{Symbol: "USDJPY", Exchange: "IDEALPRO"}).request() != nil {
+		t.Fatal("Chart-only currency pair accepted as a paper contract")
+	}
 	d := paperFactory(&feed{out: io.Discard}, 123).(*paperDesk)
 	r := review{ticket: ticket{Symbol: "MES", Expiry: "209903", Side: "SELL", Type: "LMT", Price: 6200, Stop: 6210, Target: 6180, Quantity: 1}, tick: 0.25}
 	if !d.valid(&r) || r.request().Exchange != "CME" {

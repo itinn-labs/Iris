@@ -27,7 +27,7 @@ extension StudioModel {
                 if feed.alertQuote(at: now) == nil { return "Waiting · \(feed.quotes(at: now))" }
                 return "Waiting for fresh bars"
             }
-            return "Monitoring · \(signal.hours.short)"
+            return item.isForex ? "Monitoring · FX" : "Monitoring · \(signal.hours.short)"
         }
         guard !sleeping, let feed = alertStore(rule.symbol) else { return "Waiting for a quote" }
         if rule.source == .midpoint {
@@ -292,7 +292,7 @@ private struct AlertEditor: View {
         _rule = State(initialValue: draft)
         let base = model.newAlert(for: item).threshold
         let value = initial.metric == .price ? initial.threshold : base
-        _price = State(initialValue: value > 0 ? String(format: "%.2f", value) : "")
+        _price = State(initialValue: value > 0 ? String(format: "%.*f", item.decimals, value) : "")
         _percent = State(initialValue: initial.metric == .movement ? String(format: "%.2f", initial.threshold) : "1.00")
     }
 
@@ -317,11 +317,11 @@ private struct AlertEditor: View {
         VStack(alignment: .leading, spacing: rule.metric.usesBars ? 9 : 14) {
             HStack {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(item.symbol).font(.title2.bold())
+                    Text(item.displaySymbol).font(.title2.bold())
                     Text(item.listing).font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
-                Text(model.alertStore(item.id)?.price.map(priceText) ?? "—")
+                Text(model.alertStore(item.id)?.price.map(item.formatPrice) ?? "—")
                     .font(.title2.weight(.medium)).monospacedDigit()
             }
             Divider()
@@ -399,12 +399,12 @@ private struct AlertEditor: View {
                             Text("\(ready.condition) · \(distance > 0 ? "+" : "")\(priceText(distance))% from current price")
                                 .fontWeight(.medium).foregroundStyle(.primary).monospacedDigit()
                         } else if let previous = store.previousClose, let level = ready.level(previous: previous) {
-                            Text("Previous close \(priceText(previous)) · Alert at \(priceText(level))")
+                            Text("Previous close \(item.formatPrice(previous)) · Alert at \(item.formatPrice(level))")
                                 .fontWeight(.medium).foregroundStyle(.primary).monospacedDigit()
                         }
                     }
                     if ready == nil {
-                        Text(isPrice ? "Enter a positive price in steps of \(priceText(item.tick))." :
+                        Text(isPrice ? "Enter a positive price in steps of \(item.formatPrice(item.tick))." :
                             "Enter a positive percentage with up to two decimals. A drop can’t exceed 100%.").foregroundStyle(.orange)
                     }
                     if source == nil {

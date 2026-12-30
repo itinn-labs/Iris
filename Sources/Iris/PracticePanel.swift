@@ -18,18 +18,21 @@ struct PracticeHeader: View {
             Button { practice.showChart.toggle() } label: { Image(systemName: practice.showChart ? "eye" : "eye.slash").iconTarget() }
                 .buttonStyle(.plain).help("Show Iris Paper trades and positions on matching charts")
                 .accessibilityLabel("Show Iris Paper on chart")
-            let compatible = account.currency == model.store.instrument.currency &&
+            let compatible = (model.store.instrument.isForex || account.currency == model.store.instrument.currency) &&
                 (account.source == .demo ? model.store.source == .demo : model.store.source == .connected)
             if let run = practice.runs[account.id] {
                 Button("Stop test") { practice.stop(account.id) }
                     .help("Stop \(run.plan.title). Positions and price exits remain in this account.")
             } else {
                 Button("Forward test…") { sheet = .test }
-                    .disabled(!compatible || model.store.instrument.market != nil || account.positions[model.store.instrument.id] != nil
+                    .disabled(!compatible || model.store.instrument.isForex || model.store.instrument.market != nil || account.positions[model.store.instrument.id] != nil
                               || account.limits?[model.store.instrument.id] != nil)
                     .help("Start with a flat MES or US equity position")
             }
-            Button("Trade · \(model.store.instrument.symbol)") { sheet = .trade }
+            Button("Trade · \(model.store.instrument.displaySymbol)") {
+                model.practiceOrder = PracticeOrder(pane: model.current.selected, instrument: model.store.instrument,
+                                                    account: account, action: .trade)
+            }
                 .buttonStyle(.borderedProminent)
                 .disabled(!compatible || practice.runs[account.id]?.plan.symbol == model.store.instrument.id)
         } else { Spacer() }
@@ -79,8 +82,8 @@ struct PracticePanel: View {
                     VStack(alignment: .leading, spacing: 5) {
                         switch tab {
                         case .positions:
-                            TimelineView(.periodic(from: .now, by: 2)) { tick in
-                                positions(account, now: Int(tick.date.timeIntervalSince1970))
+                            TimelineView(.periodic(from: .now, by: 2)) { _ in
+                                positions(account, now: Int(Date.now.timeIntervalSince1970))
                             }
                         case .history: history(account)
                         case .performance: performance(account)
@@ -89,11 +92,19 @@ struct PracticePanel: View {
                     }.padding(.horizontal, 16).padding(.vertical, 7).frame(maxWidth: .infinity, alignment: .leading)
                 }
                 Divider()
-                TimelineView(.periodic(from: .now, by: 2)) { tick in
+                TimelineView(.periodic(from: .now, by: 2)) { _ in
                     HStack {
                         if let run = practice.runs[account.id] {
                             Label(run.plan.title, systemImage: "play.circle.fill").foregroundStyle(.tint)
-                            Text(model.practiceStatus(account, at: tick.date))
+                            Text(model.practiceStatus(account, at: .now))
+                        } else if model.store.instrument.isForex {
+                            if model.store.practiceQuote(at: .now)?.source != account.source {
+                                Text("Waiting for fresh bid and ask · \(account.source.rawValue)")
+                            } else if practice.usdRate(model.store.instrument, account: account, now: Int(Date.now.timeIntervalSince1970)) == nil {
+                                Text(PracticeAccount.Failure.conversion.rawValue)
+                            } else {
+                                Text(account.source == .demo ? "Selected chart only · Simulated 1 pip spread" : "Buy at ask · Sell at bid · Local fills only")
+                            }
                         } else if model.store.source == .historical {
                             Text("History only. Choose Demo for offline practice or IBKR for live prices.")
                         } else if account.currency != model.store.instrument.currency {
@@ -133,8 +144,11 @@ struct PracticePanel: View {
 
     @ViewBuilder private func positions(_ account: PracticeAccount, now: Int) -> some View {
         let open = account.positions.values.sorted { $0.symbol < $1.symbol }
-        let values = open.compactMap { p in practice.price(p, source: account.source, now: now).map { p.profit(at: $0.price) } }
-        let pnl = values.count == open.count ? values.reduce(0, +) : nil
+        let marks = account.positions.compactMapValues { practice.price($0, source: account.source, now: now) }
+        let results = account.positions.compactMapValues { p in
+            marks[p.symbol].flatMap { practice.profit(p, at: $0.execution(-p.size), account: account, now: now) }
+        }
+        let pnl = results.count == open.count ? results.values.reduce(0, +) : nil
         HStack {
             metric("Starting balance", priceText(account.startingBalance))
             metric("Available", priceText(account.available))
@@ -145,15 +159,23 @@ struct PracticePanel: View {
         Divider()
         ForEach((account.limits ?? [:]).values.sorted { $0.symbol < $1.symbol }) { order in
             let expired = order.expiry.map { $0 != MESRoll(at: now).expiry } ?? false
-            let error = order.rejection ?? (expired ? "Contract rolled" : nil)
+            let item = Instrument.find(order.symbol)
+            let format = item?.formatPrice ?? priceText
+            let legacy = item?.isForex == true && order.forex != true
+            let error = order.rejection ?? (expired ? "Contract rolled" : (legacy ? "Legacy demo stock" : nil))
             HStack(spacing: 10) {
                 Text(order.expiry.map(MESRoll.symbol) ?? order.symbol).bold()
-                Text("\(order.size > 0 ? "Buy" : "Sell") \(abs(order.size)) limit  \(priceText(order.price))")
+                Text("\(order.size > 0 ? "Buy" : "Sell") \(abs(order.size)) limit  \(format(order.price))")
                 if let error { Text(error).foregroundStyle(.orange).help(error) }
                 else {
-                    if let stop = order.stop { Text("SL  " + priceText(stop)) }
-                    if let target = order.target { Text("TP  " + priceText(target)) }
-                    Text("Pending").foregroundStyle(.secondary)
+                    if let stop = order.stop { Text("SL  " + format(stop)) }
+                    if let target = order.target { Text("TP  " + format(target)) }
+                    if let status = practice.recoveryStatus[order.id] {
+                        Text(status.rawValue).foregroundStyle(.secondary)
+                            .help("Iris checks for a missed limit fill and any later TP or SL. Live monitoring resumes even if history is incomplete.")
+                    } else if let item, practice.usdRate(item, account: account, now: now) == nil {
+                        Text("Waiting for FX rate").foregroundStyle(.orange)
+                    } else { Text("Pending").foregroundStyle(.secondary) }
                 }
                 Spacer()
                 Button(error == nil ? "Cancel limit" : "Clear") { practice.cancel(order, account: account.id) }
@@ -162,27 +184,44 @@ struct PracticePanel: View {
         if open.isEmpty { Text("No open positions").foregroundStyle(.secondary).padding(.vertical, 4) }
         ForEach(open) { p in
             let rolled = p.expiry.map { $0 < MESRoll(at: now).expiry } ?? false
-            let mark = practice.price(p, source: account.source, now: now)
-            let result = mark.map { p.profit(at: $0.price) }
+            let mark = marks[p.symbol]?.execution(-p.size)
+            let result = results[p.symbol]
+            let item = Instrument.find(p.symbol)
+            let format = item?.formatPrice ?? priceText
+            let legacy = item?.isForex == true && p.forexReserve == nil
             HStack(spacing: 12) {
-                Button(p.title) {
+                Button(p.forexReserve != nil ? item?.displaySymbol ?? p.title : p.title) {
                     if let instrument = Instrument.find(p.symbol) { model.store.select(instrument, model.store.interval) }
                 }.buttonStyle(.link).disabled(model.current.overview != nil)
-                Text("\(p.size) @ \(priceText(p.average))")
-                Text("Mark  " + amount(mark?.price)).foregroundStyle(.secondary)
-                if p.stop != nil { Text("SL  " + amount(p.stop)) }
-                if p.target != nil { Text("TP  " + amount(p.target)) }
+                Text("\(p.size) @ \(format(p.average))")
+                let label = p.forexReserve == nil ? "Mark" : (p.size > 0 ? "Bid" : "Ask")
+                Text(label + "  " + (mark.map(format) ?? "—")).foregroundStyle(.secondary)
+                if let stop = p.stop { Text("SL  " + format(stop)) }
+                if let target = p.target { Text("TP  " + format(target)) }
                 Spacer(minLength: 0)
-                Text(amount(result)).foregroundStyle(tint(result ?? 0)).fontWeight(.semibold)
-                if !rolled {
+                if let mark, let pips = p.pips(at: mark) { Text(pips).foregroundStyle(tint(result ?? 0)) }
+                Text(amount(result) + (p.forexReserve == nil ? "" : " " + account.currency))
+                    .foregroundStyle(tint(result ?? 0)).fontWeight(.semibold)
+                if legacy { Text("Legacy demo stock").foregroundStyle(.secondary) }
+                if !rolled && !legacy {
                     Button("TP / SL…") { sheet = .exits(p) }
                         .disabled(practice.runs[account.id]?.plan.symbol == p.symbol)
                         .help("Set or move exits by dragging TP and SL on the chart. Open here to enter prices or remove exits. Stop a running test first.")
                 }
-                Button(rolled ? "Settle…" : "Close…") { sheet = .reduce(p) }
-                    .disabled(practice.runs[account.id]?.plan.symbol == p.symbol)
+                Button(rolled ? "Settle…" : "Close…") {
+                    if !rolled, p.symbol == model.store.instrument.id {
+                        model.practiceOrder = PracticeOrder(pane: model.current.selected, instrument: model.store.instrument,
+                                                            account: account, action: .reduce(p))
+                    } else { sheet = .reduce(p) }
+                }
+                    .disabled(legacy || practice.runs[account.id]?.plan.symbol == p.symbol)
                     .help("Stop the test before closing a managed position manually")
             }.frame(height: 24)
+            if let status = practice.recoveryStatus[p.id] {
+                Label(status.rawValue, systemImage: status == .checking ? "clock.arrow.circlepath" : "exclamationmark.triangle")
+                    .foregroundStyle(.secondary)
+                    .help("Iris checks for missed TP and SL exits after reconnecting. Incomplete history leaves live monitoring active.")
+            }
         }
     }
 
@@ -202,7 +241,7 @@ struct PracticePanel: View {
                     Text("Side / size").frame(width: 92, alignment: .leading)
                     Text("Price").frame(width: 80, alignment: .trailing)
                     Text("Fee").frame(width: 58, alignment: .trailing)
-                    Text("Realized net").frame(width: 90, alignment: .trailing)
+                    Text("Realized net · \(account.currency)").frame(width: 162, alignment: .trailing)
                     Text("Source · Reason").frame(maxWidth: .infinity, alignment: .leading)
                 }.font(.caption).foregroundStyle(.secondary)
                 ForEach(fills.reversed()) { fill in
@@ -211,9 +250,10 @@ struct PracticePanel: View {
                         Text(date(fill.time)).frame(width: 158, alignment: .leading)
                         Text(fill.title).fontWeight(.medium).frame(width: 78, alignment: .leading)
                         Text("\(fill.size > 0 ? "Buy" : "Sell")  \(abs(fill.size))").frame(width: 92, alignment: .leading)
-                        Text(priceText(fill.price)).frame(width: 80, alignment: .trailing)
+                        Text(Instrument.find(fill.symbol)?.formatPrice(fill.price) ?? priceText(fill.price)).frame(width: 80, alignment: .trailing)
                         Text(priceText(fill.fee)).frame(width: 58, alignment: .trailing)
-                        Text(amount(fill.net)).foregroundStyle(tint(fill.net ?? 0)).frame(width: 90, alignment: .trailing)
+                        let move = fill.closed?.pips(at: fill.price).map { $0 + "  ·  " } ?? ""
+                        Text(move + amount(fill.net)).foregroundStyle(tint(fill.net ?? 0)).frame(width: 162, alignment: .trailing)
                         Text(fill.reason + (test.map { " · " + $0.name } ?? "")).frame(maxWidth: .infinity, alignment: .leading)
                     }.frame(height: 22).help(test?.title ?? fill.reason)
                 }

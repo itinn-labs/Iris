@@ -32,7 +32,7 @@ struct SessionBars {
     init(_ bars: [Candle], instrument: Instrument, interval: Interval, hours: TradingHours = .extended) {
         self.hours = hours
         extended = bars
-        guard interval.isIntraday else {
+        guard interval.isIntraday, !instrument.isForex else {
             regular = bars
             regularIndices = []
             return

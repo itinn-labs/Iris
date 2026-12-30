@@ -42,6 +42,7 @@ struct Dashboard: View {
     private var plot: CandlePlot { compact ? quickPlot : (windowPane ?? model.current.selected).plot }
     @State private var inspected: Candle?
     private var overview: Bool { windowPane == nil && model.current.overview != nil }
+    private var order: PracticeOrder? { compact || windowPane != nil ? nil : model.practiceOrder }
     @State private var adding = false
     @State private var studioHeight: CGFloat = 735
     @State private var search = false
@@ -73,9 +74,9 @@ struct Dashboard: View {
                 Divider()
             }
             if compact || windowPane != nil || (!overview && model.current.layout == .single) {
-                if !compact && windowPane == nil && model.portfolio.expanded && studioHeight < 640 {
+                if !compact && windowPane == nil && (model.portfolio.expanded || order != nil) && studioHeight < 640 {
                     HStack(spacing: 10) {
-                        Text(store.price.map(priceText) ?? "—").font(.title3.bold())
+                        Text(store.price.map(instrument.formatPrice) ?? "—").font(.title3.bold())
                         if model.settings.countdown.inHeader { CandleCountdown(store: store) }
                         ChartHoursMenu(store: store, compact: true)
                         TickerLinkButton(model: model, pane: model.current.selected).labelStyle(.iconOnly)
@@ -92,11 +93,13 @@ struct Dashboard: View {
             } else {
                 if !overview, model.practice.visible, let account = model.practice.selected {
                     QuickPaperTrade(model: model, account: account, instrument: instrument)
-                        .id(account.id.uuidString + instrument.id)
-                    Divider()
+                        .id(account.id.uuidString + instrument.id).id(model.current.selected.id)
+                        .frame(height: order == nil ? nil : 0).clipped()
+                        .disabled(order != nil).accessibilityHidden(order != nil)
+                    if order == nil { Divider() }
                 }
                 HStack(spacing: 0) {
-                    if model.watchlists.sidebar {
+                    if model.watchlists.sidebar && order == nil {
                         WatchlistPanel(model: model, accent: accent)
                             .frame(width: 304).background(chrome)
                         Divider()
@@ -107,9 +110,14 @@ struct Dashboard: View {
                     } else {
                         analysisGrid
                     }
+                    if let order {
+                        Divider()
+                        PracticeEditor(model: model, action: order.action, order: order)
+                            .id(order.id).frame(width: 350).background(chrome)
+                    }
                 }
             }
-            if !compact && windowPane == nil && model.portfolio.expanded {
+            if !compact && windowPane == nil && model.portfolio.expanded && order == nil {
                 PortfolioPanel(model: model, portfolio: model.paper.selected ? model.paper.portfolio : model.portfolio, maxHeight: max(145, studioHeight * 0.48 - 72),
                                accent: accent) { settings = true }
             }
@@ -137,6 +145,9 @@ struct Dashboard: View {
         }
         .ignoresSafeArea()
         .sheet(item: paperDraft) { item in PaperOrderSheet(model: model, draft: item) }
+        .onChange(of: order?.matches(model)) {
+            if order?.matches(model) == false { model.practiceOrder = nil }
+        }
         .onChange(of: model.current.id) { search = false; inspected = nil }
         .onChange(of: store.requestID) { inspected = nil }
         .onChange(of: store.interval) { inspected = nil }
@@ -149,7 +160,7 @@ struct Dashboard: View {
         return GeometryReader { area in
             let width = area.size.width / CGFloat(layout.columns)
             let available = area.size.height / CGFloat(layout.rows)
-            let height = model.portfolio.expanded ? max(layout.rows == 2 ? 190 : 150, available) : available
+            let height = model.portfolio.expanded && order == nil ? max(layout.rows == 2 ? 190 : 150, available) : available
             let grid = ForEach(Array(model.current.visible.enumerated()), id: \.element.id) { index, pane in
                 let active = index == model.current.focus
                 ChartTile(model: model, pane: pane, index: index, single: layout == .single,
@@ -231,8 +242,8 @@ struct Dashboard: View {
             } else {
                 Button { search = true } label: {
                     HStack(spacing: 7) {
-                        Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                        Text(instrument.symbol).font(.system(size: 14, weight: .semibold))
+                        if !compact || !instrument.isForex { Image(systemName: "magnifyingglass").foregroundStyle(.secondary) }
+                        Text(instrument.displaySymbol).font(.system(size: 14, weight: .semibold))
                         Image(systemName: "chevron.down").font(.caption2.bold()).foregroundStyle(.secondary)
                     }.padding(.vertical, 7).contentShape(Rectangle())
                 }
@@ -266,7 +277,8 @@ struct Dashboard: View {
             .accessibilityLabel("Indicators and presets")
             .iconHelp("Add or configure chart indicators and presets")
             .popover(isPresented: $indicators, arrowEdge: .bottom) {
-                IndicatorPanel(presets: store.presets, instrument: instrument, interval: store.interval,
+                IndicatorPanel(presets: store.presets, instrument: overview ? model.current.overviewControls.instrument : instrument,
+                               interval: store.interval,
                                chartHours: store.chartHours, compact: compact || overview || (windowPane == nil && model.current.layout != .single), overview: overview)
             }
             if !compact && !overview {
@@ -276,14 +288,14 @@ struct Dashboard: View {
                         Image(systemName: "chart.xyaxis.line")
                     }
                     .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(store.simulateHull && instrument.market == nil ? accent : .secondary)
+                    .foregroundStyle(store.simulateHull && instrument.market == nil && !instrument.isForex ? accent : .secondary)
                     .padding(.horizontal, 8).frame(height: 27)
-                    .background(accent.opacity(store.simulateHull && instrument.market == nil ? 0.1 : 0), in: RoundedRectangle(cornerRadius: 7))
+                    .background(accent.opacity(store.simulateHull && instrument.market == nil && !instrument.isForex ? 0.1 : 0), in: RoundedRectangle(cornerRadius: 7))
                     .contentShape(Rectangle())
                 }
                 .accessibilityLabel("Strategies")
-                .disabled(instrument.market != nil)
-                .iconHelp(instrument.market == nil ? "Strategies · Simulation only" : "Strategies use US session hours and USD costs. Choose a US listing or MES.")
+                .disabled(instrument.market != nil || instrument.isForex)
+                .iconHelp(instrument.market == nil && !instrument.isForex ? "Strategies · Simulation only" : "Strategies use US session hours and USD costs. Choose a US listing or MES.")
                 .popover(isPresented: $strategies, arrowEdge: .bottom) {
                     StrategyPanel(store: store, plot: plot, accent: accent, settings: model.settings)
                 }
@@ -353,10 +365,10 @@ struct Dashboard: View {
             HStack(spacing: 8) {
                 Text(instrument.name).font(.system(size: compact ? 13 : 15, weight: .semibold)).lineLimit(1)
                     .help("\(instrument.name) · \(store.listing)")
-                if !store.contract.isEmpty { Text(store.contract).fontWeight(.medium) }
+                if !store.contract.isEmpty && !instrument.isForex { Text(store.contract).fontWeight(.medium) }
                 Text(store.listing).foregroundStyle(.secondary).font(.system(size: compact ? 11 : 12)).fixedSize()
                 Spacer()
-                ChartHoursMenu(store: store, compact: compact)
+                ChartHoursMenu(store: overview ? model.current.overviewControls : store, compact: compact)
                 if overview {
                     Text("All charts").font(.caption).foregroundStyle(.secondary)
                 } else if compact {
@@ -366,14 +378,14 @@ struct Dashboard: View {
                 }
             }
             HStack(alignment: .center, spacing: 10) {
-                Text(store.price.map(priceText) ?? "—")
+                Text(store.price.map(instrument.formatPrice) ?? "—")
                     .font(.system(size: compact ? 26 : 34, weight: .semibold, design: .rounded))
                 if let price = store.price, let base = store.previousClose, base > 0 {
                     let change = price - base
                     let sign = change > 0 ? "+" : change < 0 ? "−" : ""
                     HStack(spacing: 3) {
                         Image(systemName: change > 0 ? "arrow.up.right" : change < 0 ? "arrow.down.right" : "arrow.right")
-                        Text("\(sign)\(priceText(abs(change))) (\(sign)\(priceText(abs(change / base * 100)))%)")
+                        Text("\(sign)\(instrument.formatPrice(abs(change))) (\(sign)\(priceText(abs(change / base * 100)))%)")
                     }
                     .font(.system(size: compact ? 12 : 14, weight: .semibold))
                     .foregroundStyle(Ink.movement(change, dark: dark))
@@ -396,11 +408,16 @@ struct Dashboard: View {
         if let latest = store.chartBars.displayed.last {
             let bar = inspected ?? latest
             HStack(spacing: compact ? 0 : 22) {
-                metric("Open", priceText(bar.open))
-                metric("High", priceText(bar.high))
-                metric("Low", priceText(bar.low))
-                metric("Close", priceText(bar.close))
-                metric("Volume", volumeText(bar.volume))
+                metric("Open", instrument.formatPrice(bar.open))
+                metric("High", instrument.formatPrice(bar.high))
+                metric("Low", instrument.formatPrice(bar.low))
+                metric("Close", instrument.formatPrice(bar.close))
+                if !instrument.isForex {
+                    metric("Volume", volumeText(bar.volume))
+                } else if store.source == .connected {
+                    metric("Bid", store.bid.map(instrument.formatPrice) ?? "—")
+                    metric("Ask", store.ask.map(instrument.formatPrice) ?? "—")
+                }
             }
         }
     }
@@ -425,7 +442,7 @@ struct Dashboard: View {
                     Circle().fill(status == "Live" ? Color.green : store.source == .offline ? .red : .orange)
                         .frame(width: 7, height: 7)
                 }
-                if overview && !compact { Text(instrument.symbol).bold() }
+                if overview && !compact { Text(instrument.displaySymbol).bold() }
                 Text(status).fontWeight(.medium).layoutPriority(1)
                     .help(store.freshnessNote(at: context.date, timeZone: model.settings.timeZone(for: instrument)) ?? fullStatus)
                 if let date = store.midpoint?.updated ?? store.timestamp {
@@ -442,7 +459,7 @@ struct Dashboard: View {
                     if overview {
                         OverviewRefresh(model: model, now: context.date, openSettings: openSettings)
                     }
-                    if store.simulateHull && instrument.market == nil {
+                    if store.simulateHull && instrument.market == nil && !instrument.isForex {
                         Button { strategies.toggle() } label: {
                             Label(store.simulation?.summary ?? "Simulation paused", systemImage: "chart.xyaxis.line")
                         }

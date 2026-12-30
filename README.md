@@ -13,6 +13,8 @@ Check a ticker in the macOS menu bar, then open Iris Studio for a closer look. I
 - Set [price, daily change, indicator and simulated strategy alerts](GUIDE.md#alerts) from a chart or watchlist. [Manage notifications](GUIDE.md#managing-notifications), snooze alerts or open the triggering candle.
 - Compare up to 16 tickers in [Overview](GUIDE.md#overview). Sync zoom, time and crosshairs, or link individual charts by symbol.
 - Inspect candlesticks, volume and indicators. Save presets and [draw on a chart](GUIDE.md#drawings-and-measurements).
+- Chart seven [Forex pairs](GUIDE.md#forex), including EUR/USD. Practice with bid and ask prices and track results in pips and your account currency.
+- Place and adjust simulated limit orders, stops and targets on the chart. Iris Paper checks for [missed fills and exits](GUIDE.md#missed-limits-stops-and-targets) after reconnecting.
 - Test Hull and WaveTrend [strategies](GUIDE.md#strategies) on historical candles, or run local forward tests in [Iris Paper](GUIDE.md#iris-paper).
 
 Start with Demo to explore synthetic prices without signing in. Import your own CSV history, use a personal MarketData.app token or connect Interactive Brokers through Trader Workstation or IB Gateway.

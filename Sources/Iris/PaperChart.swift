@@ -14,7 +14,7 @@ struct PaperChartPosition: Equatable {
 
 extension PaperSession {
     func chartPosition(for instrument: Instrument, at now: Date) -> PaperChartPosition? {
-        guard selected, armed, ready, portfolio.showPositions, portfolio.showOrders,
+        guard !instrument.isForex, selected, armed, ready, portfolio.showPositions, portfolio.showOrders,
               let data = portfolio.snapshot, (0...45).contains(Int(now.timeIntervalSince1970) - data.workingAt) else { return nil }
         let expiry = instrument.isFuture ? MESRoll(at: Int(now.timeIntervalSince1970)).expiry : nil
         let matching = data.positions.filter { $0.contract.matches(instrument, expiry: expiry) }

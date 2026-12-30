@@ -62,9 +62,9 @@ struct ChartBadges {
 
 extension AccountOverlay {
     func draw(in cg: CGContext, scale: DrawingScale, indices: ClosedRange<Int>, dark: Bool, pointer: CGPoint?,
-              zone: TimeZone, trades: [AccountTradeMark], moving: ChartExit? = nil) -> [ChartExitHandle] {
-        guard !holdings.isEmpty || !orders.isEmpty || !fills.isEmpty else { return [] }
-        var handles: [ChartExitHandle] = []
+              zone: TimeZone, trades: [AccountTradeMark], moving: ChartOrderLevel? = nil) -> [ChartOrderHandle] {
+        guard pendingLimit != nil || !holdings.isEmpty || !orders.isEmpty || !fills.isEmpty else { return [] }
+        var handles: [ChartOrderHandle] = []
         let area = scale.area
         cg.saveGState()
         defer { cg.restoreGState() }
@@ -90,13 +90,30 @@ extension AccountOverlay {
             return paper == true ? "IB Paper" : "IB"
         }
         func qty(_ q: Double) -> String { q.formatted(.number.precision(.fractionLength(0...6))) }
+        // Nearby FX levels can share a few pixels. Keep their labels in price order even near a pane edge.
+        var forexCenters: [Double: CGFloat] = [:]
+        if scale.instrument.isForex {
+            var prices = holdings.map(\.average) + orders.flatMap { [$0.limit, $0.stop] }
+            if let order = pendingLimit?.order { prices += [order.price, order.stop, order.target] }
+            let levels = Set(prices.compactMap { $0 }).sorted(by: >)
+            if area.height >= CGFloat(levels.count) * 22 + 2 {
+                var minimum = area.minY + 12
+                for (i, price) in levels.enumerated() {
+                    let y = area.minY + (scale.top - price) / scale.range * area.height
+                    let maximum = area.maxY - 12 - CGFloat(levels.count - i - 1) * 22
+                    let center = min(maximum, max(minimum, y))
+                    forexCenters[price] = center
+                    minimum = center + 22
+                }
+            }
+        }
         func level(_ price: Double, _ title: String, _ color: NSColor, _ contract: BrokerListing,
-                   order: Bool, exit: ChartExit? = nil, missing: [ChartExit] = []) {
+                   order: Bool, control: ChartOrderLevel? = nil, adding: ChartExitPosition? = nil) {
             guard let first = indices.first(where: { contract.matches(scale.instrument, expiry: scale.bars[$0].mesExpiry) }) else { return }
-            if let exit, exit == moving { return }
+            if let control, control == moving { return }
             let p = scale.point(DrawingAnchor(time: scale.bars[first].time, price: price))
             var left = max(area.minX, p.x - scale.spacing / 2)
-            if editable != nil {
+            if editable != nil || pendingLimit != nil {
                 for tag in badges.used.dropFirst(candleCount) where tag.minX <= 3 && p.y >= tag.minY && p.y <= tag.maxY {
                     left = max(left, tag.maxX)
                 }
@@ -114,30 +131,50 @@ extension AccountOverlay {
             }
             let arrow = outside ? (p.y < area.minY ? "↑ " : "↓ ") : ""
             let pin = CGPoint(x: left, y: min(area.maxY, max(area.minY, p.y)))
-            let caption = arrow + (exit == nil ? "" : "↕ ") + title
-            let center = CGPoint(x: area.minX + 45, y: pin.y)
-            let trailing = CGFloat(missing.count) * 40
+            let caption = arrow + (control == nil || area.width < 190 ? "" : "↕ ") + title
+            let center = CGPoint(x: area.minX + 45, y: forexCenters[price] ?? pin.y)
+            let canCancel: Bool
+            if case .limit = control { canCancel = true } else { canCancel = false }
+            let missing = adding?.missing ?? []
+            let cancelWidth = canCancel ? ChartOrderHandle.cancelWidth : 0
+            let chipWidth: CGFloat = area.width < 230 ? 27 : 40
+            let trailing = cancelWidth + CGFloat(missing.count) * chipWidth
             var rect = badges.label(caption, pin: pin, center: center, ink: color, cg: cg, trailing: trailing)
-            if rect == nil, !missing.isEmpty {
+            if rect == nil, control != nil || !missing.isEmpty || pendingLimit != nil {
                 // At high zoom even the last eight bars can span the whole pane.
-                var compact = ChartBadges(area: area, dark: dark)
-                rect = compact.label(arrow + origin(contract, true), pin: pin, center: center, ink: color, cg: cg, trailing: trailing)
+                var compact = ChartBadges(area: area, dark: dark, used: Array(badges.used.dropFirst(candleCount)))
+                let short = control != nil ? caption : arrow + origin(contract, true)
+                rect = compact.label(short, pin: pin, center: center, ink: color, cg: cg, trailing: trailing, allowMargins: true)
                 if let rect { badges.used.append(rect) }
             }
-            if let exit {
+            if let control {
                 let line = CGRect(x: left, y: p.y - 4, width: area.maxX - left, height: 8)
-                handles.append(ChartExitHandle(exit: exit, badge: rect ?? .null, line: outside ? .null : line))
+                let handle = ChartOrderHandle(level: control, badge: rect ?? .null, line: outside ? .null : line)
+                handles.append(handle)
+                if canCancel, let rect {
+                    let button = handle.cancelRect
+                    color.withAlphaComponent(dark ? 0.18 : 0.11).setFill()
+                    NSBezierPath(roundedRect: button.insetBy(dx: 1, dy: 1), xRadius: 4, yRadius: 4).fill()
+                    cg.setStrokeColor(color.cgColor)
+                    cg.setLineWidth(1.5)
+                    for dy: CGFloat in [-3.5, 3.5] {
+                        cg.move(to: CGPoint(x: button.midX - 3.5, y: rect.midY - dy))
+                        cg.addLine(to: CGPoint(x: button.midX + 3.5, y: rect.midY + dy))
+                    }
+                    cg.strokePath()
+                }
             }
-            if let rect {
+            if let rect, let adding {
                 for (i, kind) in missing.enumerated() {
-                    let chip = CGRect(x: rect.maxX - CGFloat(missing.count - i) * 40, y: rect.minY + 1,
-                                      width: 37, height: 17)
+                    let chip = CGRect(x: rect.maxX - cancelWidth - CGFloat(missing.count - i) * chipWidth,
+                                      y: rect.minY + 1, width: chipWidth - 3, height: 17)
                     let tint = ink(kind == .target)
                     tint.withAlphaComponent(dark ? 0.18 : 0.11).setFill()
                     NSBezierPath(roundedRect: chip, xRadius: 4, yRadius: 4).fill()
-                    (("+ " + kind.rawValue) as NSString).draw(at: CGPoint(x: chip.minX + 4, y: chip.minY + 1),
+                    let label = (chipWidth < 40 ? "" : "+ ") + kind.rawValue
+                    (label as NSString).draw(at: CGPoint(x: chip.minX + 4, y: chip.minY + 1),
                         withAttributes: [.font: DrawingShape.font, .foregroundColor: tint])
-                    handles.append(ChartExitHandle(exit: kind, badge: chip, line: .null))
+                    handles.append(ChartOrderHandle(level: .exit(adding, kind), badge: chip, line: .null))
                 }
             }
         }
@@ -145,33 +182,41 @@ extension AccountOverlay {
             guard let average = p.average else { return }
             let side = p.quantity > 0 ? "Long" : "Short"
             let unit = p.stream?.unrealized == nil ? p.contract.currency : "P&L"
-            let pnl = p.displayedUnrealized.map { "  ·  \($0 > 0 ? "+" : "")\(priceText($0 == 0 ? 0 : $0)) \(unit)" } ?? ""
+            var pnl = p.displayedUnrealized.map { "  ·  \($0 > 0 ? "+" : "")\(priceText($0 == 0 ? 0 : $0)) \(unit)" } ?? ""
+            if scale.instrument.isForex, let mark = p.price {
+                let move = scale.instrument.pipText(entry: average, exit: mark, size: p.quantity > 0 ? 1 : -1)
+                pnl = "  ·  " + move + (pnl.isEmpty ? "  ·  — " + unit : pnl)
+            }
             let compact = interactive(p.contract, p.paper) && area.width < 430
-            let title = compact ? "\(p.quantity > 0 ? "▲" : "▼") \(priceText(average))" + pnl :
-                "\(origin(p.contract, p.paper)) \(side) \(qty(abs(p.quantity))) @ \(priceText(average))" + pnl
+            let title = compact ? "\(p.quantity > 0 ? "▲" : "▼") \(scale.instrument.formatPrice(average))" + pnl :
+                "\(origin(p.contract, p.paper)) \(side) \(qty(abs(p.quantity))) @ \(scale.instrument.formatPrice(average))" + pnl
             level(average, title, ink((p.displayedUnrealized ?? 0) >= 0), p.contract, order: false,
-                  missing: interactive(p.contract, p.paper) ? editable?.missing ?? [] : [])
+                  adding: interactive(p.contract, p.paper) ? editable : nil)
+        }
+        let color = Ink.color(dark ? 0xffc277 : 0xa45500)
+        func exitTitle(_ exit: ChartExit, price: Double, source: String, gross: Bool = false) -> String {
+            let prefix = area.width < 265 ? "" : source + " "
+            let level = prefix + exit.rawValue + " · " + scale.instrument.formatPrice(price)
+            guard let exitEstimate else { return level }
+            let detail = exitEstimate.detail(at: price, includePips: area.width >= 430)
+            return level + " · " + detail + (gross ? " gross" : "")
         }
         func orderLevel(_ order: BrokerOrder) {
             guard ["Submitted","PreSubmitted","PendingCancel"].contains(order.status) else { return }
             let source = origin(order.contract, order.paper)
-            let color = Ink.color(dark ? 0xffc277 : 0xa45500)
-            if order.type == "Local limit", let price = order.limit {
-                level(price, "Iris \(order.side) \(qty(order.quantity ?? 0)) limit · " + priceText(price),
-                      color, order.contract, order: true)
-                return
-            }
-            let adjustable = interactive(order.contract, order.paper)
-            let named = order.contract.practiceSource != nil || adjustable
+            let adjustable = interactive(order.contract, order.paper) ? editable : nil
+            let named = order.contract.practiceSource != nil || adjustable != nil
             if let limit = order.limit {
-                let title = named ? "\(source) TP · " : "\(source) \(order.side) limit · "
-                level(limit, title + priceText(limit), named ? ink(true) : color, order.contract,
-                      order: true, exit: adjustable ? .target : nil)
+                let title = named ? exitTitle(.target, price: limit, source: source, gross: order.paper == true) :
+                    "\(source) \(order.side) limit · " + scale.instrument.formatPrice(limit)
+                level(limit, title, named ? ink(true) : color, order.contract,
+                      order: true, control: adjustable.map { .exit($0, .target) })
             }
             if let stop = order.stop {
-                let title = named ? "\(source) SL · " : "\(source) \(order.side) stop · "
-                level(stop, title + priceText(stop), named ? ink(false) : color, order.contract,
-                      order: true, exit: adjustable ? .stop : nil)
+                let title = named ? exitTitle(.stop, price: stop, source: source, gross: order.paper == true) :
+                    "\(source) \(order.side) stop · " + scale.instrument.formatPrice(stop)
+                level(stop, title, named ? ink(false) : color, order.contract,
+                      order: true, control: adjustable.map { .exit($0, .stop) })
             }
         }
         // Reserve room for the open position controls before laying out fill labels.
@@ -180,6 +225,31 @@ extension AccountOverlay {
         }
         for p in holdings where interactive(p.contract, p.paper) { holding(p) }
         for order in orders where interactive(order.contract, order.paper) { orderLevel(order) }
+        if let pending = pendingLimit {
+            let entry = pending.order
+            let side = entry.size > 0 ? "Buy" : "Sell"
+            let protection: ChartExitPosition? = entry.position == nil ? .pending(pending) : nil
+            let title: String
+            if area.width < 195 && protection?.missing.count == 2 {
+                title = String(side.prefix(1)) + " "
+            } else if area.width < 240 {
+                title = side + " "
+            } else if area.width < 300 {
+                title = "\(side) \(abs(entry.size)) · "
+            } else {
+                title = "Iris " + pending.title + " · "
+            }
+            level(entry.price, title + scale.instrument.formatPrice(entry.price), color, pending.contract,
+                  order: true, control: .limit(pending), adding: protection)
+            if let protection {
+                for (exit, price) in [(ChartExit.target, entry.target), (.stop, entry.stop)] {
+                    guard let price else { continue }
+                    let handle = ChartOrderLevel.exit(protection, exit)
+                    level(price, exitTitle(exit, price: price, source: "Pending"), ink(exit == .target), pending.contract,
+                          order: true, control: handle)
+                }
+            }
+        }
         for p in holdings where !interactive(p.contract, p.paper) { holding(p) }
         for order in orders where !interactive(order.contract, order.paper) { orderLevel(order) }
         // Keep individual markers when the chart session omits a leg.
@@ -210,7 +280,7 @@ extension AccountOverlay {
                 reserved = true
             }
             let center = CGPoint(x: p.x, y: p.y + sign * 42)
-            var text = "\(origin(f.contract, f.paper)) \(f.action) \(qty(f.quantity))  ·  \(priceText(f.price))"
+            var text = "\(origin(f.contract, f.paper)) \(f.action) \(qty(f.quantity))  ·  \(scale.instrument.formatPrice(f.price))"
             if let result = f.reportedResult {
                 text += "  ·  \(result > 0 ? "+" : "")\(priceText(result)) P&L"
             }
@@ -224,39 +294,48 @@ extension AccountOverlay {
 }
 
 extension IrisPaper {
-    func addOverlay(to result: inout AccountOverlay, instrument: Instrument, source: PracticeSource) {
+    func addOverlay(to result: inout AccountOverlay, instrument: Instrument, source: PracticeSource, limitsOnly: Bool) {
         guard let account = selected, account.source == source else { return }
         let now = Int(Date.now.timeIntervalSince1970)
         let expiry = instrument.isFuture ? MESRoll(at: now).expiry : nil
         func listing(_ month: Int?) -> BrokerListing {
             BrokerListing(contractID: 0, symbol: instrument.symbol, local: month.map(MESRoll.symbol) ?? instrument.symbol,
-                          kind: instrument.isFuture ? "FUT" : "STK", currency: instrument.currency,
+                          kind: instrument.isForex ? "CASH" : (instrument.isFuture ? "FUT" : "STK"), currency: account.currency,
                           venue: instrument.market?.rawValue ?? instrument.venue, expiry: month.map(String.init) ?? "",
                           practiceSource: source)
         }
-        if let position = account.positions[instrument.id], position.expiry == expiry {
+        func estimate(entry: Double, size: Int) -> ChartExitEstimate {
+            ChartExitEstimate(instrument, entry: entry, size: size, account: account,
+                              usdRate: usdRate(instrument, account: account, now: now))
+        }
+        if let order = account.limits?[instrument.id], order.expiry == expiry, order.rejection == nil,
+           !instrument.isForex || order.forex == true {
+            result.pendingLimit = ChartLimit(accountID: account.id, order: order, contract: listing(expiry))
+            if order.position == nil, order.stop != nil || order.target != nil {
+                result.exitEstimate = estimate(entry: order.price, size: order.size)
+            }
+        }
+        if limitsOnly { return }
+        if let position = account.positions[instrument.id], position.expiry == expiry,
+           !instrument.isForex || position.forexReserve != nil {
             if runs[account.id]?.plan.symbol != instrument.id && failure == nil {
                 result.editable = .iris(accountID: account.id, position: position)
             }
             let item = listing(position.expiry)
-            let mark = price(position, source: source, now: now)
+            let mark = price(position, source: source, now: now)?.execution(-position.size)
             result.holdings.append(Holding(contract: item, quantity: Double(position.size), average: position.average,
-                price: mark?.price, value: nil, unrealized: mark.map { position.profit(at: $0.price) }, realized: nil))
+                price: mark, value: nil, unrealized: mark.flatMap { profit(position, at: $0, account: account, now: now) }, realized: nil))
             if position.stop != nil || position.target != nil {
+                result.exitEstimate = estimate(entry: position.average, size: position.size)
                 result.orders.append(BrokerOrder(contract: item, side: position.size > 0 ? "SELL" : "BUY", type: "Local",
                     status: "Submitted", tif: "", quantity: Double(abs(position.size)), filled: 0,
                     limit: position.target, stop: position.stop))
             }
         }
-        if let order = account.limits?[instrument.id], order.expiry == expiry, order.rejection == nil {
-            result.orders.append(BrokerOrder(contract: listing(expiry), side: order.size > 0 ? "Buy" : "Sell",
-                type: "Local limit", status: "Submitted", tif: "", quantity: Double(abs(order.size)), filled: 0,
-                limit: order.price, stop: nil))
-        }
         var basis: BrokerFill?
         var quantity = 0
         let start = result.fills.count
-        for f in account.fills where f.symbol == instrument.id {
+        for f in account.fills where f.symbol == instrument.id && (!instrument.isForex || f.forexRate != nil) {
             let fill = BrokerFill(contract: listing(f.expiry), time: f.time, reported: f.reason,
                 side: f.size > 0 ? "BUY" : "SELL", exchange: "Iris", quantity: Double(abs(f.size)), price: f.price,
                 fee: f.fee, feeCurrency: account.currency)
@@ -264,7 +343,7 @@ extension IrisPaper {
             // Older journals have no exit snapshot. Reconstruct only the known average and size.
             if let net = f.net, let entry = basis {
                 result.accountTrades.append(AccountTrade(entry: entry, exit: fill, stop: f.closed?.stop,
-                                                          target: f.closed?.target, pnl: net))
+                                                          target: f.closed?.target, pnl: net, pips: f.closed?.pips(at: f.price)))
             } else if let entry = basis {
                 let average = (entry.price * Double(quantity) + f.price * Double(f.size)) / Double(quantity + f.size)
                 basis = BrokerFill(contract: entry.contract, time: entry.time, reported: "Average", side: entry.side,
@@ -276,9 +355,9 @@ extension IrisPaper {
         }
         result.fills[start...].reverse()
         if let entry = basis, let p = account.positions[instrument.id], p.expiry == expiry {
-            let mark = price(p, source: source, now: now)
+            let mark = price(p, source: source, now: now)?.execution(-p.size)
             result.accountTrades.append(AccountTrade(entry: entry, exit: nil, stop: p.stop, target: p.target,
-                pnl: mark.map { p.profit(at: $0.price) }))
+                pnl: mark.flatMap { profit(p, at: $0, account: account, now: now) }, pips: mark.flatMap { p.pips(at: $0) }))
         }
     }
 }

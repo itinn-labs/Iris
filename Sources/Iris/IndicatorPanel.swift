@@ -19,7 +19,7 @@ struct IndicatorPanel: View {
     private var period: String { interval == .month ? "Yearly" : interval == .week ? "Monthly" : "Weekly" }
     private var volumeHeight: Int { presets.current.volumeSettings.heightPercent(compact: compact) }
     private var volumeOpacity: Int { presets.current.volumeSettings.opacityPercent(dark: scheme == .dark) }
-    private var boundary: String { instrument.isFuture ? "17:00 Chicago" : "Midnight \(instrument.market?.city ?? "New York")" }
+    private var boundary: String { instrument.isForex ? "\(instrument.sessionEndHour):00 New York" : instrument.isFuture ? "17:00 Chicago" : "Midnight \(instrument.market?.city ?? "New York")" }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 13) {
@@ -51,8 +51,13 @@ struct IndicatorPanel: View {
     private var options: some View {
         Group {
             if !overview { sessionsAndLevels }
-            editorRow("Volume", value: $presets.current.volume, target: .volume,
-                      note: "Height \(volumeHeight)% · Opacity \(volumeOpacity)%")
+            if instrument.isForex {
+                Text("Forex midpoint candles have no traded volume or VWAP.")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else {
+                editorRow("Volume", value: $presets.current.volume, target: .volume,
+                          note: "Height \(volumeHeight)% · Opacity \(volumeOpacity)%")
+            }
             let active = presets.current.averages.filter(\.enabled)
             let summary = active.prefix(4).map(\.title).joined(separator: " · ")
             editorRow("MA Ribbon", value: $presets.current.ribbon, hours: $presets.current.hours.ribbon, target: .ribbon,
@@ -60,18 +65,20 @@ struct IndicatorPanel: View {
             let hull = presets.current.hullSettings
             editorRow("Hull", value: $presets.current.hull, hours: $presets.current.hours.hull, target: .hull,
                       note: "HMA \(hull.length) · \(hull.source.rawValue) · Colored by slope")
-            HStack {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("VWAP").fontWeight(.medium)
-                    let regular = presets.current.hours.vwap.hours(on: chartHours) == .regular
-                    let start = instrument.market.map { "\($0.hours.prefix(5)) \($0.city)" } ?? "09:30 New York"
-                    Text(weekly ? "\(period) · HLC3" : overview ? "Per session · HLC3" : "\(regular ? start : boundary) · HLC3")
-                        .font(.caption).foregroundStyle(.secondary)
+            if !instrument.isForex {
+                HStack {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("VWAP").fontWeight(.medium)
+                        let regular = presets.current.hours.vwap.hours(on: chartHours) == .regular
+                        let start = instrument.market.map { "\($0.hours.prefix(5)) \($0.city)" } ?? "09:30 New York"
+                        Text(weekly ? "\(period) · HLC3" : overview ? "Per session · HLC3" : "\(regular ? start : boundary) · HLC3")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    LineColor(color: $presets.current.vwapColor, name: "VWAP")
+                    hoursMenu("VWAP", $presets.current.hours.vwap)
+                    Toggle("VWAP", isOn: $presets.current.vwap).labelsHidden().toggleStyle(.switch).controlSize(.small)
                 }
-                Spacer()
-                LineColor(color: $presets.current.vwapColor, name: "VWAP")
-                hoursMenu("VWAP", $presets.current.hours.vwap)
-                Toggle("VWAP", isOn: $presets.current.vwap).labelsHidden().toggleStyle(.switch).controlSize(.small)
             }
             if overview {
                 Button("Clear indicators") { presets.current.clear() }
@@ -82,10 +89,13 @@ struct IndicatorPanel: View {
 
     private var sessionsAndLevels: some View {
         Group {
-            switchRow(instrument.market == nil ? "Day & US sessions" : "Day & market sessions", value: $presets.current.sessions,
+            switchRow(instrument.isForex ? "Forex trading day" : instrument.market == nil ? "Day & US sessions" : "Day & market sessions", value: $presets.current.sessions,
                       note: weekly ? "\(period) dividers on \(interval.rawValue) candles" : "Purple divider · \(boundary)")
             if presets.current.sessions && !weekly {
-                if let market = instrument.market {
+                if instrument.isForex {
+                    Label(instrument.sessionHours, systemImage: "clock")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else if let market = instrument.market {
                     Label("\(market.name) · \(instrument.sessionHours)", systemImage: "clock")
                         .font(.callout).foregroundStyle(.secondary)
                 } else {
@@ -187,7 +197,7 @@ struct IndicatorPanel: View {
     }
 
     @ViewBuilder private func hoursMenu(_ title: String, _ choice: Binding<SessionChoice>) -> some View {
-        if interval.isIntraday {
+        if interval.isIntraday && !instrument.isForex {
             let name = choice.wrappedValue == .chart ? "Chart" : choice.wrappedValue.hours(on: chartHours).short
             Menu {
                 Picker("Session", selection: choice) {

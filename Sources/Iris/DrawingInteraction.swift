@@ -61,6 +61,7 @@ final class DrawingInteraction {
 
     func choose(_ next: DrawingTool?) {
         cancel()
+        if next?.isPlan == true && scale?.instrument.isForex == true { return }
         tool = next
         if let next, next != .measure { layer?.book.hideAll = false }
         focus()

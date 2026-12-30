@@ -13,6 +13,40 @@ enum PracticeSheet: Identifiable {
     }
 }
 
+// A modeless ticket keeps the original chart, account and position while the user picks a price.
+struct PracticeOrder: Identifiable {
+    let id = UUID()
+    let pane: ChartPane
+    let instrument: Instrument
+    let account: PracticeAccount
+    let action: PracticeSheet
+    var limit: Double?
+    var buy = true
+
+    @MainActor func matches(_ model: StudioModel) -> Bool {
+        model.practice.visible && model.practice.selected?.id == account.id &&
+        model.current.selected === pane && pane.store.instrument.id == instrument.id
+    }
+}
+
+extension StudioModel {
+    func limitAction(for pane: ChartPane) -> ((Double, Bool) -> Void)? {
+        let item = pane.store.instrument
+        guard practice.visible, practiceOrder == nil, let account = practice.selected,
+              practice.failure == nil, item.isForex || account.currency == item.currency, account.limits?[item.id] == nil,
+              practice.runs[account.id]?.plan.symbol != item.id,
+              pane.store.source == (account.source == .demo ? .demo : .connected) else { return nil }
+        let accountID = account.id
+        return { [weak self, weak pane] price, buy in
+            guard let self, let pane, item.validTick(price), let selected = practice.selected,
+                  selected.id == accountID, practiceOrder == nil else { return }
+            let order = PracticeOrder(pane: pane, instrument: item, account: selected, action: .trade,
+                                      limit: price, buy: buy)
+            if order.matches(self) { practiceOrder = order }
+        }
+    }
+}
+
 struct PracticeEditor: View {
     let model: StudioModel
     let action: PracticeSheet
@@ -20,7 +54,8 @@ struct PracticeEditor: View {
     private let instrument: Instrument
     private let previous: PracticePosition?
     private let choices: [(name: String, config: StrategyConfiguration)]
-    @Environment(\.dismiss) private var dismiss
+    private let order: PracticeOrder?
+    @Environment(\.dismiss) private var dismissSheet
     @State private var name = ""
     @State private var balance = "100000"
     @State private var shareFee = "0.01"
@@ -39,11 +74,12 @@ struct PracticeEditor: View {
     @State private var issue = ""
     private var practice: IrisPaper { model.practice }
 
-    init(model: StudioModel, action: PracticeSheet) {
+    init(model: StudioModel, action: PracticeSheet, order: PracticeOrder? = nil) {
         self.model = model
         self.action = action
+        self.order = order
         let store = model.store
-        account = model.practice.selected
+        account = order?.account ?? model.practice.selected
         switch action {
         case .reduce(let position), .exits(let position):
             previous = position
@@ -55,20 +91,29 @@ struct PracticeEditor: View {
                 _target = State(initialValue: position.target.map { String($0) } ?? "")
             }
         default:
-            instrument = store.instrument
-            previous = account?.positions[store.instrument.id]
-            _buy = State(initialValue: true)
-            _size = State(initialValue: "1")
+            instrument = order?.instrument ?? store.instrument
+            previous = account?.positions[instrument.id]
+            _buy = State(initialValue: order?.buy ?? true)
+            _size = State(initialValue: instrument.isForex ? "1000" : "1")
+        }
+        if let price = order?.limit {
+            _useLimit = State(initialValue: true)
+            _limit = State(initialValue: String(format: "%.*f", instrument.decimals, price))
         }
         let label = store.strategyChoices.first { $0.config.sameInputs(as: store.strategy) }?.name ?? store.strategyIndicators.name
         choices = [("Chart · " + label, store.strategy)] + store.strategyChoices
         _frame = State(initialValue: store.interval)
-        _currency = State(initialValue: store.instrument.currency)
+        _currency = State(initialValue: store.instrument.isForex ? "USD" : store.instrument.currency)
         _source = State(initialValue: store.source == .demo || store.source == .historical ? .demo : .live)
     }
 
+    private func dismiss() {
+        if order != nil { model.practiceOrder = nil }
+        else { dismissSheet() }
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 13) {
+        VStack(alignment: .leading, spacing: order == nil ? 13 : 10) {
             HStack {
                 Text(action.id).font(.title3.bold())
                 Spacer()
@@ -79,19 +124,20 @@ struct PracticeEditor: View {
                 create
             } else if let account {
                 HStack {
-                    Text(account.name).bold()
-                    Text("·  \(account.source.rawValue)").foregroundStyle(.secondary)
+                    Text(account.name).bold().lineLimit(1).help(account.name)
+                    Text("·  \(account.source.rawValue)").foregroundStyle(.secondary).fixedSize()
                     Spacer()
-                    Text("\(instrument.id)  ·  \(account.currency)").fontWeight(.semibold)
+                    Text("\(instrument.isForex ? instrument.displaySymbol : instrument.id)  ·  \(account.currency)").fontWeight(.semibold)
                 }
-                TimelineView(.periodic(from: .now, by: 1)) { context in
-                    VStack(alignment: .leading, spacing: 12) {
-                        if case .test = action { forward(account, now: context.date) }
-                        else if case .exits(let position) = action { exits(account, position, now: context.date) }
+                TimelineView(.periodic(from: .now, by: 1)) { _ in
+                    let now = Date.now
+                    VStack(alignment: .leading, spacing: order == nil ? 12 : 8) {
+                        if case .test = action { forward(account, now: now) }
+                        else if case .exits(let position) = action { exits(account, position, now: now) }
                         else if let previous, let expiry = previous.expiry,
-                                expiry < MESRoll(at: Int(context.date.timeIntervalSince1970)).expiry {
+                                expiry < MESRoll(at: Int(now.timeIntervalSince1970)).expiry {
                             settle(account, previous)
-                        } else { ticket(account, now: context.date) }
+                        } else { ticket(account, now: now) }
                     }
                 }
             }
@@ -99,8 +145,9 @@ struct PracticeEditor: View {
                 Text(error).font(.callout).foregroundStyle(.red)
             }
         }
-        .lineLimit(nil).controlSize(.regular).monospacedDigit().padding(22).frame(width: 465)
-        .fixedSize(horizontal: false, vertical: true)
+        .lineLimit(nil).controlSize(.regular).monospacedDigit().padding(order == nil ? 22 : 16)
+        .frame(width: order == nil ? 465 : nil)
+        .fixedSize(horizontal: false, vertical: order == nil)
     }
 
     private func field(_ label: String, _ text: Binding<String>, hint: String = "") -> some View {
@@ -176,12 +223,12 @@ struct PracticeEditor: View {
     @ViewBuilder private func exits(_ account: PracticeAccount, _ p: PracticePosition, now: Date) -> some View {
         let mark = quote(account, at: now)
         let changed = p.stop != stopPrice || p.target != targetPrice
-        let valid = instrument.validExits(long: p.size > 0, mark: mark?.price ?? 0, stop: stopPrice, target: targetPrice)
+        let valid = instrument.validExits(long: p.size > 0, mark: mark?.execution(-p.size) ?? 0, stop: stopPrice, target: targetPrice)
         let current = practice.selected?.positions[p.symbol] == p && practice.selected?.id == account.id
         HStack {
-            Text("\(p.size > 0 ? "Long" : "Short") \(abs(p.size)) \(p.title) @ \(priceText(p.average))")
+            Text("\(p.size > 0 ? "Long" : "Short") \(abs(p.size)) \(p.title) @ \(instrument.formatPrice(p.average))")
             Spacer()
-            Text("Last  " + (mark.map { priceText($0.price) } ?? "—")).fontWeight(.medium)
+            Text("Exit  " + (mark.map { instrument.formatPrice($0.execution(-p.size)) } ?? "—")).fontWeight(.medium)
         }
         HStack {
             field("Take profit", $target, hint: "None")
@@ -191,9 +238,7 @@ struct PracticeEditor: View {
         else if mark == nil { Text("Waiting for a fresh matching price.").foregroundStyle(.secondary) }
         else if !valid { Text(PracticeAccount.Failure.levels.rawValue).foregroundStyle(.orange) }
         else {
-            let fees = 2 * Double(abs(p.size)) * account.fee(p.symbol)
-            if let targetPrice { estimate("Net at target", p.profit(at: targetPrice) - fees, account.currency) }
-            if let stopPrice { estimate("Net at stop", p.profit(at: stopPrice) - fees, account.currency) }
+            estimates(entry: p.average, size: p.size, account: account, now: now)
         }
         Text("Clear a field to remove that exit. The first level reached closes the remaining position at the observed price while Iris runs. Estimates include fees. Gaps can change the fill.")
             .font(.callout).foregroundStyle(.secondary)
@@ -208,57 +253,107 @@ struct PracticeEditor: View {
         }
     }
 
-    private func estimate(_ label: String, _ amount: Double, _ currency: String) -> some View {
-        HStack {
-            Text(label)
-            Spacer()
-            Text((amount > 0 ? "+" : "") + priceText(amount) + " " + currency).fontWeight(.semibold)
+    @ViewBuilder private func estimates(entry: Double, size: Int, account: PracticeAccount, now: Date) -> some View {
+        let usd = practice.usdRate(instrument, account: account, now: Int(now.timeIntervalSince1970))
+        let estimate = ChartExitEstimate(instrument, entry: entry, size: size, account: account, usdRate: usd)
+        if instrument.isForex, previous == nil, let rate = instrument.quoteRate(to: account.currency, price: entry, usdRate: usd) {
+            LabeledContent("Est. reserved", value: priceText(Double(abs(size)) * entry * rate) + " " + account.currency)
+        }
+        ForEach([ChartExit.target, .stop], id: \.self) { exit in
+            if let price = exit == .target ? targetPrice : stopPrice, instrument.validTick(price) {
+                HStack {
+                    Text(exit == .target ? "Net at target" : "Net at stop")
+                    Spacer()
+                    if instrument.isForex { Text(instrument.pipText(entry: entry, exit: price, size: size)) }
+                    if let money = estimate.money(at: price) {
+                        Text(money).fontWeight(.semibold)
+                    } else { Text("Awaiting FX rate").foregroundStyle(.secondary) }
+                }
+            }
         }
     }
 
-    @ViewBuilder private func ticket(_ account: PracticeAccount, now: Date) -> some View {
-        let price = quote(account, at: now)
+    @ViewBuilder private func orderFields(_ account: PracticeAccount, price: PracticeQuote?, now: Date) -> some View {
         let fee = Double(abs(signedSize)) * account.fee(instrument.id)
-        let limitPrice = useLimit ? Double(limit) ?? -1 : nil
-        HStack {
+        HStack(alignment: .bottom) {
             Picker("Order type", selection: $useLimit) {
                 Text("Market").tag(false)
                 Text("Limit").tag(true)
             }.labelsHidden().pickerStyle(.segmented)
-            if useLimit { field("Limit price", $limit) }
+            if useLimit {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Limit price").font(.callout).foregroundStyle(.secondary)
+                    PracticeLimitField(plot: order?.pane.plot, text: $limit)
+                        .textFieldStyle(.roundedBorder)
+                }
+            }
         }
-        HStack {
+        if useLimit, order != nil {
+            Text("Click the limit field, then pick a price on the chart.").font(.callout).foregroundStyle(.secondary)
+        }
+        HStack(alignment: .bottom) {
             Picker("Direction", selection: $buy) { Text("Buy").tag(true); Text("Sell").tag(false) }
                 .labelsHidden().pickerStyle(.segmented).disabled(reducing)
-            field(instrument.isFuture ? "Contracts" : "Shares", $size)
+            field(instrument.isForex ? "Units (\(instrument.symbol.prefix(3)))" : (instrument.isFuture ? "Contracts" : "Shares"), $size)
         }
         if let previous {
-            Text("Open  \(previous.size) \(previous.title)  @  \(priceText(previous.average))")
+            Text("Open  \(previous.size) \(previous.title)  @  \(instrument.formatPrice(previous.average))")
         } else {
             HStack {
                 field("Stop loss", $stop, hint: "Optional")
                 field("Take profit", $target, hint: "Optional")
             }
         }
-        if let price {
+        if let price, instrument.isForex {
+            Text(price.displayPrices).fontWeight(.medium)
+            let spread = (price.execution(1) - price.execution(-1)) / instrument.pip
+            LabeledContent(buy ? "Buy at ask" : "Sell at bid", value: String(format: "Spread  %.1f pip%@", spread, abs(spread - 1) < 0.05 ? "" : "s"))
+            if previous == nil, signedSize != 0 {
+                let entry = useLimit ? Double(limit) ?? 0 : price.execution(signedSize)
+                if instrument.validTick(entry) {
+                    estimates(entry: entry, size: signedSize, account: account, now: now)
+                }
+            }
+        } else if let price {
             LabeledContent("Last trade", value: priceText(price.price))
             LabeledContent("Estimated fee", value: "\(priceText(fee)) \(account.currency)")
         } else { Text("Waiting for a fresh matching \(account.source.rawValue.lowercased()) quote.").foregroundStyle(.secondary) }
         if instrument.isFuture { Text("MES uses $5 per point. Iris does not model futures margin.").font(.callout) }
-        if useLimit {
-            Text("Buy at or below your limit, sell at or above. Fills use fresh trades while Iris runs. Limits persist until filled or canceled in Positions. Funds are checked again at fill.")
+        if instrument.isForex {
+            Text("Full value reserved · No leverage or share fees. Long exits use the bid, short exits use the ask. Limits and exits need fresh quotes while Iris runs.")
                 .font(.callout).foregroundStyle(.secondary)
-            if let limitPrice, !limit.isEmpty && !instrument.validTick(limitPrice) {
-                Text(PracticeAccount.Failure.limit.rawValue).foregroundStyle(.orange)
-            } else if let limitPrice, !limit.isEmpty, let price, buy ? price.price <= limitPrice : price.price >= limitPrice {
-                Text("This limit can fill immediately.").foregroundStyle(.orange)
-            }
+        } else if useLimit {
+            Text("Buy at or below the limit, sell at or above. Fills need fresh trades while Iris runs. Drag the pending line to adjust it or click × to cancel.")
+                .font(.callout).foregroundStyle(.secondary)
         } else {
             Text("Simulates a market fill at the latest observed trade. Stops and targets use observed prices while Iris is running. Gaps can change the fill.")
             .font(.callout).foregroundStyle(.secondary)
         }
+    }
+
+    @ViewBuilder private func ticket(_ account: PracticeAccount, now: Date) -> some View {
+        let price = quote(account, at: now)
+        let limitPrice = useLimit ? Double(limit) ?? -1 : nil
+        if order == nil {
+            orderFields(account, price: price, now: now)
+        } else {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 8) { orderFields(account, price: price, now: now) }
+                    .padding(4)
+            }
+        }
+        if let limitPrice, !limit.isEmpty {
+            if !instrument.validTick(limitPrice) {
+                Text(PracticeAccount.Failure.limit.rawValue).foregroundStyle(.orange)
+            } else if let price, buy ? price.execution(1) <= limitPrice : price.execution(-1) >= limitPrice {
+                Text("This limit can fill immediately.").foregroundStyle(.orange)
+            }
+        }
+        let rate = practice.usdRate(instrument, account: account, now: Int(now.timeIntervalSince1970))
+        if rate == nil { Text(PracticeAccount.Failure.conversion.rawValue).foregroundStyle(.orange) }
         buttons(useLimit ? (buy ? "Place buy limit" : "Place sell limit") : (buy ? "Simulate buy" : "Simulate sell"),
-                enabled: price != nil && signedSize != 0 && (limitPrice.map(instrument.validTick) ?? true)) {
+                enabled: price != nil && rate != nil && signedSize != 0 && (limitPrice.map(instrument.validTick) ?? true)) {
+            guard order?.matches(model) != false else { issue = "Chart or account changed."; return }
             guard let fresh = quote(account, at: .now) else { issue = "Quote is no longer fresh."; return }
             do {
                 try practice.manual(account: account.id, quote: fresh, size: signedSize, expected: previous,
@@ -290,7 +385,7 @@ struct PracticeEditor: View {
                     Text($0.rawValue).tag($0)
                 }
             }.disabled(account.source == .demo)
-            field(instrument.isFuture ? "Contracts" : "Shares", $size)
+            field(instrument.isForex ? "Units (\(instrument.symbol.prefix(3)))" : (instrument.isFuture ? "Contracts" : "Shares"), $size)
         }
         Text(config.indicators.summary)
         Text((wave?.riskSummary ?? config.exits.summary(for: instrument)) + " · " +

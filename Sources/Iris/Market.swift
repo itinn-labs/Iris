@@ -58,16 +58,30 @@ struct Instrument: Equatable, Identifiable {
     let name: String
     let demoPrice: Double
     var market: EuropeanMarket?
+    var isForex = false
     // Keep existing US workspace keys and qualify overseas listings, e.g. IBIS:SAP.
     var id: String { market.map { "\($0.rawValue):\(symbol)" } ?? symbol }
     var hasName: Bool { name != "\(market?.name ?? "US") stock · \(symbol)" }
     var isFuture: Bool { market == nil && symbol == "MES" }
-    var tick: Double { isFuture ? 0.25 : 0.01 }
+    var displaySymbol: String { isForex ? "\(symbol.prefix(3))/\(symbol.suffix(3))" : symbol }
+    var pip: Double { currency == "JPY" ? 0.01 : 0.0001 }
+    var tick: Double { isForex ? pip / 10 : (isFuture ? 0.25 : 0.01) }
+    var decimals: Int { isForex ? (currency == "JPY" ? 3 : 5) : 2 }
+    func formatPrice(_ price: Double) -> String {
+        isForex ? String(format: "%.*f", decimals, price) : priceText(price)
+    }
+    // IDEALPRO reports an earlier daily break for NZD. Native daily bars
+    // already carry their trading date, including during the evening.
+    var sessionEndHour: Int { isForex && symbol == "NZDUSD" ? 13 : 17 }
+    var tradingDayShift: Int { isFuture || isForex ? (24 - sessionEndHour) * 3600 : 0 }
     var contractDollarsPerPoint: Double? { id == "MES" ? 5 : nil }
     var zone: TimeZone { market?.zone ?? TimeZone(identifier: isFuture ? "America/Chicago" : "America/New_York")! }
-    var venue: String { market?.name ?? (isFuture ? "CME" : "SMART") }
-    var currency: String { market?.currency ?? "USD" }
-    var sessionHours: String { market.map { "\($0.hours) \($0.city)" } ?? "09:30–16:00 New York" }
+    var venue: String { isForex ? "IDEALPRO" : market?.name ?? (isFuture ? "CME" : "SMART") }
+    var currency: String { isForex ? String(symbol.suffix(3)) : market?.currency ?? "USD" }
+    var sessionHours: String {
+        if isForex { return "Sun–Fri · Daily break \(sessionEndHour):00–\(sessionEndHour):15 New York · Check IBKR for exceptions" }
+        return market.map { "\($0.hours) \($0.city)" } ?? "09:30–16:00 New York"
+    }
     var listing: String { "\(venue) · \(currency)" }
 
     static let catalog = [
@@ -105,7 +119,14 @@ struct Instrument: Equatable, Identifiable {
         Instrument(symbol: "MC", name: "LVMH", demoPrice: 100, market: .paris),
         Instrument(symbol: "NESN", name: "Nestlé", demoPrice: 100, market: .zurich),
         Instrument(symbol: "VOO", name: "Vanguard S&P 500 ETF", demoPrice: 100),
-        Instrument(symbol: "VTI", name: "Vanguard Total Stock Market ETF", demoPrice: 100)
+        Instrument(symbol: "VTI", name: "Vanguard Total Stock Market ETF", demoPrice: 100),
+        Instrument(symbol: "EURUSD", name: "Euro / US dollar", demoPrice: 1.08235, isForex: true),
+        Instrument(symbol: "GBPUSD", name: "British pound / US dollar", demoPrice: 1.27132, isForex: true),
+        Instrument(symbol: "USDJPY", name: "US dollar / Japanese yen", demoPrice: 149.385, isForex: true),
+        Instrument(symbol: "USDCHF", name: "US dollar / Swiss franc", demoPrice: 0.89328, isForex: true),
+        Instrument(symbol: "USDCAD", name: "US dollar / Canadian dollar", demoPrice: 1.36485, isForex: true),
+        Instrument(symbol: "AUDUSD", name: "Australian dollar / US dollar", demoPrice: 0.65214, isForex: true),
+        Instrument(symbol: "NZDUSD", name: "New Zealand dollar / US dollar", demoPrice: 0.61248, isForex: true)
     ]
 
     private static let aliases = [
@@ -123,6 +144,10 @@ struct Instrument: Equatable, Identifiable {
             return catalog.first { $0.id == key } ??
                 Instrument(symbol: String(parts[1]), name: names[key] ?? "\(market.name) stock · \(parts[1])",
                            demoPrice: 100, market: market)
+        }
+        if key.wholeMatch(of: /[A-Z]{3}[.\/][A-Z]{3}/) != nil {
+            let pair = String(key.prefix(3) + key.suffix(3))
+            if let fx = catalog.first(where: { $0.isForex && $0.symbol == pair }) { return fx }
         }
         let symbol = key
         // IBKR uses a space for share classes, for example BRK B.
@@ -163,6 +188,7 @@ struct Instrument: Equatable, Identifiable {
             let alias = aliases[item.id] ?? ""
             let name = item.hasName ? searchKey(item.name) : ""
             if symbol == key { return 0 }
+            if item.isForex && (key == "FX" || key == "FOREX" || symbol.hasSuffix(key) && key.count == 3) { return 1 }
             if alias == key || name == key { return 1 }
             if symbol.hasPrefix(key) { return 2 }
             if name.hasPrefix(key) || alias.hasPrefix(key) { return 3 }

@@ -83,6 +83,7 @@ struct SymbolPicker: View {
     @FocusState private var focused: Bool
     private var lookup: String {
         let text = Instrument.searchTerms(query).text
+        if Instrument.find(text)?.isForex == true { return "" }
         return store.source == .connected && (1...80).contains(text.count) && text.contains(where: \.isLetter) ? text : ""
     }
     private var searching: Bool { !lookup.isEmpty && completed != lookup }
@@ -98,7 +99,7 @@ struct SymbolPicker: View {
         VStack(spacing: 6) {
             HStack {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField("Search company, ETF or ticker", text: $query)
+                TextField("Search company, ticker or FX pair", text: $query)
                     .textFieldStyle(.plain)
                     .focused($focused)
                     .onChange(of: query) { highlighted = nil; submitWhenReady = false }
@@ -206,7 +207,7 @@ struct SymbolPicker: View {
                         Image(systemName: checked ? "checkmark.square.fill" : "square")
                             .foregroundStyle(checked ? Color.accentColor : Color.secondary)
                     }
-                    Text(selection.symbol).bold().fixedSize().frame(minWidth: 56, alignment: .leading)
+                    Text(selection.displaySymbol).bold().fixedSize().frame(minWidth: 56, alignment: .leading)
                     Text(name).lineLimit(1).foregroundStyle(.secondary)
                     Spacer(minLength: 0)
                     Text(listing).foregroundStyle(.secondary).font(.caption.weight(.medium)).fixedSize()
@@ -489,8 +490,10 @@ struct ConnectionPanel: View {
                             }
                             let times = store.activity(at: context.date)
                             let quote = store.quotes(at: context.date)
-                            LabeledContent("Last trade", value: quote + (times.trade.map { " · \($0)" } ?? ""))
-                            if let book = times.book { LabeledContent("Bid/ask change", value: book) }
+                            LabeledContent(store.instrument.isForex ? "Midpoint" : "Last trade", value: quote + ((store.instrument.isForex ? times.price : times.trade).map { " · \($0)" } ?? ""))
+                            if store.instrument.isForex, let bid = store.bid, let ask = store.ask, bid <= ask {
+                                LabeledContent("Bid / ask", value: "\(store.instrument.formatPrice(bid)) / \(store.instrument.formatPrice(ask))")
+                            } else if let book = times.book { LabeledContent("Bid/ask change", value: book) }
                             if let bar = times.bar { LabeledContent("Candle update", value: bar) }
                             if let note = store.freshnessNote(at: context.date) {
                                 Text(note)
@@ -549,7 +552,9 @@ struct ChartHoursMenu: View {
     let compact: Bool
 
     var body: some View {
-        if store.interval.isIntraday {
+        if store.instrument.isForex {
+            Text("FX").font(.caption.bold()).foregroundStyle(.secondary).help(store.instrument.sessionHours)
+        } else if store.interval.isIntraday {
             Menu {
                 Picker("Chart session", selection: $store.chartHours) {
                     Text("Regular hours · \(store.instrument.sessionHours)").tag(TradingHours.regular)

@@ -12,7 +12,7 @@ enum DataProvider: String, Codable, CaseIterable {
 }
 
 extension Instrument {
-    var supportsMarketData: Bool { !isFuture && market == nil }
+    var supportsMarketData: Bool { !isFuture && !isForex && market == nil }
     var marketSymbol: String { symbol.replacingOccurrences(of: " ", with: ".") }
 }
 

@@ -86,6 +86,13 @@ final class Workspace: Identifiable {
     var visible: ArraySlice<ChartPane> { panes.prefix(overview == nil ? layout.count : panes.count) }
     var active: [ChartPane] { Array(visible) + windows }
     var selected: ChartPane { panes[focus] }
+
+    // Selecting an FX tile must leave hours and volume controls available to the other markets.
+    var overviewControls: MarketStore {
+        guard overview != nil, selected.store.instrument.isForex else { return selected.store }
+        return panes.first { !$0.store.instrument.isForex }?.store ?? selected.store
+    }
+
     func instrument(for group: LinkGroup) -> Instrument? {
         (panes + windows).first { $0.linkGroup == group }?.store.instrument
     }
@@ -138,6 +145,7 @@ final class StudioModel {
     let portfolio = PortfolioStore()
     let paper: PaperSession
     let practice: IrisPaper
+    var practiceOrder: PracticeOrder?
     enum PortfolioMode: String { case readOnly, brokerPaper, irisPaper }
     var portfolioMode: PortfolioMode {
         get { practice.visible ? .irisPaper : (paper.selected ? .brokerPaper : .readOnly) }
@@ -156,8 +164,9 @@ final class StudioModel {
     @ObservationIgnored private(set) var preloading: MarketStore?
     @ObservationIgnored private var warmed = [Preload: Date]()
 
-    func accountOverlay(for instrument: Instrument) -> AccountOverlay {
+    func accountOverlay(for instrument: Instrument, limitsOnly: Bool = false) -> AccountOverlay {
         if tradesHidden { return AccountOverlay(hidden: true) }
+        if limitsOnly && !practice.visible { return AccountOverlay() }
         let provider = providers.provider(for: instrument)
         if provider == .csv || provider == .marketData { return AccountOverlay() }
         let simulated = provider == .demo || store.connection == .demo
@@ -169,12 +178,13 @@ final class StudioModel {
             var result = paper.portfolio.overlay(for: instrument)
             if let position = paper.chartPosition(for: instrument, at: .now) {
                 result.editable = .ibkr(position)
+                result.exitEstimate = ChartExitEstimate(instrument, broker: position)
             }
             return result
         case .irisPaper:
             var result = AccountOverlay()
             if practice.showChart {
-                practice.addOverlay(to: &result, instrument: instrument, source: simulated ? .demo : .live)
+                practice.addOverlay(to: &result, instrument: instrument, source: simulated ? .demo : .live, limitsOnly: limitsOnly)
             }
             return result
         }
@@ -337,6 +347,7 @@ final class StudioModel {
 
     private func save() {
         syncWatchFeeds()
+        if practice.visible { syncPracticeFeeds() }
         guard let index = workspaces.firstIndex(where: { $0 === current }) else { return }
         let state = Saved(selected: index, workspaces: workspaces.map(\.configuration))
         defaults.set(try? JSONEncoder().encode(state), forKey: "workspaces")
@@ -1070,12 +1081,22 @@ extension StudioModel {
             let plan = practice.runs[account.id]?.plan
             if let plan { demand[PracticeFeedKey(plan.symbol, plan: plan), default: []].append(account.id) }
             let pending = (account.limits ?? [:]).values.filter { $0.rejection == nil }.map(\.symbol)
-            for symbol in Set(account.positions.keys).union(pending) where plan?.symbol != symbol {
+            let symbols = Set(account.positions.keys).union(pending)
+            for symbol in symbols where plan?.symbol != symbol {
                 demand[PracticeFeedKey(symbol, plan: nil), default: []].append(account.id)
+            }
+            var conversions = symbols
+            if practice.visible, practice.selected?.id == account.id { conversions.insert(store.instrument.id) }
+            for symbol in conversions {
+                if let pair = Instrument.find(symbol)?.conversionPair(to: account.currency) {
+                    let key = PracticeFeedKey(pair, plan: nil)
+                    if demand[key] == nil { demand[key] = [] }
+                }
             }
         }
         practiceUsers = demand
         for key in Array(practiceFeeds.keys) where demand[key] == nil {
+            if practiceFeeds[key]?.instrument.isForex == true { practice.updateForexBook(key.symbol, quote: nil) }
             practiceFeeds.removeValue(forKey: key)?.stop()
         }
         for (key, ids) in demand where practiceFeeds[key] == nil {
@@ -1085,6 +1106,7 @@ extension StudioModel {
                                    strategyExits: plan?.strategy.exits, chartHours: key.regular ? .regular : .extended)
             let feed = MarketStore(defaults: defaults, library: library, chart: setup)
             feed.practiceFeed = true
+            feed.quotesOnly = feed.instrument.isForex
             feed.isOverview = true
             practiceFeeds[key] = feed
             feed.beginConnection(broker)
@@ -1096,13 +1118,39 @@ extension StudioModel {
         let now = Date()
         feed.receive(event, now: now)
         let users = practiceUsers[key] ?? []
+        if event.kind == "contract", let broker {
+            let parent = feed.requestID
+            for id in users {
+                practice.recoverExits(account: id, instrument: feed.instrument,
+                                      until: Int(now.timeIntervalSince1970)) { [weak self, weak feed] symbol, side, stamp, days in
+                    guard let self, self.broker === broker, let feed, feed.requestID == parent,
+                          self.practiceFeeds[key] === feed else { throw CancellationError() }
+                    let input = symbol == key.symbol ? feed : self.practiceInput(for: symbol)
+                    guard let input else { throw CancellationError() }
+                    return try await broker.exitHistory(parent: input.requestID, side: side, stamp: stamp, days: days)
+                }
+            }
+        }
         if event.kind == "history" || event.kind == "snapshot" {
             if key.simulate {
                 for id in users { practice.baseline(id, candle: feed.series.candles.last?.time) }
             }
             return
         }
-        guard ["last", "tradeTime", "bar"].contains(event.kind), let quote = feed.practiceQuote(at: now) else { return }
+        if feed.instrument.isForex {
+            guard ["fxBid", "fxAsk", "type", "quoteError", "contractError", "fxHours"].contains(event.kind) else { return }
+            if practice.updateForexBook(key.symbol, quote: feed.practiceQuote(at: now)) {
+                for account in practice.accounts where account.source == .live {
+                    let symbols = Set(account.positions.keys).union((account.limits ?? [:]).keys)
+                    for symbol in symbols where Instrument.find(symbol)?.conversionPair(to: account.currency) == key.symbol {
+                        if let current = practiceInput(for: symbol)?.practiceQuote(at: now) {
+                            practice.observe(current, now: Int(now.timeIntervalSince1970), account: account.id)
+                        }
+                    }
+                }
+            }
+        } else if !["last", "tradeTime", "bar"].contains(event.kind) { return }
+        guard let quote = feed.practiceQuote(at: now) else { return }
         for id in users {
             practice.observe(quote, now: Int(now.timeIntervalSince1970), account: id, bars: key.simulate ? feed.forwardBars : nil)
         }
@@ -1110,6 +1158,10 @@ extension StudioModel {
 
     func practiceInput(for plan: ForwardPlan) -> MarketStore? {
         practiceFeeds[PracticeFeedKey(plan.symbol, plan: plan)]
+    }
+
+    func practiceInput(for symbol: String) -> MarketStore? {
+        practiceFeeds[PracticeFeedKey(symbol, plan: nil)]
     }
 
     func practiceStatus(_ account: PracticeAccount, at now: Date) -> String {

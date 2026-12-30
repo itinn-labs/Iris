@@ -161,7 +161,7 @@ struct WaveTrend: Codable, Equatable {
         for (i, bar) in bars.enumerated() {
             let time = Date(timeIntervalSince1970: Double(bar.time))
             let local = (bar.time + zone.secondsFromGMT(for: time)) / 60
-            let minute = local - anchor
+            let minute = instrument.isForex ? bar.time / 60 : local - anchor
             // Native bars can start with a short session fragment. At the chart's own
             // interval each candle is already a bucket, even if two starts share a clock bucket.
             if hourlyAvailable {
@@ -172,7 +172,7 @@ struct WaveTrend: Codable, Equatable {
             }
 
             // The Unix epoch was a Thursday. MES Sunday evening belongs to Monday.
-            let tradingMinute = local + (instrument.isFuture && interval.isIntraday ? 420 : 0)
+            let tradingMinute = local + (interval.isIntraday ? instrument.tradingDayShift / 60 : 0)
             let key = (tradingMinute / 1440 + 3) / 7
             if key != week {
                 if weekStartKnown, let week, key == week + 1 {
@@ -180,7 +180,8 @@ struct WaveTrend: Codable, Equatable {
                     priorWeek = change > 0 ? 1 : change < 0 ? -1 : 0
                 } else { priorWeek = nil }
                 weekStartKnown = week != nil || ((tradingMinute / 1440 + 3) % 7 == 0 &&
-                    (!interval.isIntraday || minute % 1440 == (hours == .extended && !instrument.isFuture && instrument.market == nil ? 240 : 0)))
+                    (!interval.isIntraday || (instrument.isForex ? local % 1440 == 1035 :
+                        minute % 1440 == (hours == .extended && !instrument.isFuture && instrument.market == nil ? 240 : 0))))
                 week = key
                 firstOpen = bar.open
             }

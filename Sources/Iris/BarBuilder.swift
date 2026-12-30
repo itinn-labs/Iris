@@ -9,6 +9,7 @@ struct BarBuilder {
     let waveReplay: Bool
     private let zone: TimeZone
     private let future: Bool
+    private let forexEnd: Int?
     private let market: EuropeanMarket?
     private(set) var latest: Candle?
     private(set) var components = Series()
@@ -41,10 +42,11 @@ struct BarBuilder {
         self.interval = interval
         zone = instrument.zone
         future = instrument.isFuture
+        forexEnd = instrument.isForex ? instrument.sessionEndHour * 3600 : nil
         market = instrument.market
         replay = simulate && HullSimulation.supports(instrument, interval)
         waveReplay = replay && wave
-        splitSession = (market != nil || (replay && !wave) || sessionAligned) && interval.isIntraday && 30 % interval.minutes != 0
+        splitSession = !instrument.isForex && (market != nil || (replay && !wave) || sessionAligned) && interval.isIntraday && 30 % interval.minutes != 0
         if let historySource {
             source = historySource
         } else if !interval.isIntraday {
@@ -62,10 +64,18 @@ struct BarBuilder {
     }
 
     private func start(_ stamp: Int) -> Int {
-        if !interval.isIntraday { return interval.calendarStart(stamp, zone: zone, cmeSession: future && source.isIntraday) }
+        if !interval.isIntraday {
+            let shift = source.isIntraday ? forexEnd.map { 86400 - $0 } ?? 0 : 0
+            return interval.calendarStart(stamp + shift, zone: zone, cmeSession: future && source.isIntraday)
+        }
         let local = stamp + zone.secondsFromGMT(for: Date(timeIntervalSince1970: Double(stamp)))
         let midnight = stamp - local % 86400
         var anchor = midnight
+        if let forexEnd {
+            let cut = midnight + forexEnd
+            anchor = stamp >= cut ? cut : cut - 86400
+            return max(anchor + 900, anchor + (stamp - anchor) / interval.seconds * interval.seconds)
+        }
         if future {
             // Chicago times. Cut the replay at the cash open and close, including short final candles.
             let minute = (stamp - midnight) / 60
@@ -89,7 +99,7 @@ struct BarBuilder {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = zone
         let date = Date(timeIntervalSince1970: Double(stamp))
-        if !interval.isIntraday && demo {
+        if !interval.isIntraday && demo && forexEnd == nil {
             return interval.offset(stamp, by: 1, zone: zone)
         }
         if interval == .week || interval == .month {
@@ -97,6 +107,7 @@ struct BarBuilder {
             // closures and shorter sessions. See the calendars in the README.
             var end = calendar.date(byAdding: interval.calendarUnit, value: 1, to: date)!
             repeat { end = calendar.date(byAdding: .day, value: -1, to: end)! } while calendar.isDateInWeekend(end)
+            if let forexEnd { return Int(end.timeIntervalSince1970) + forexEnd }
             let parts = calendar.dateComponents([.year, .month, .day], from: end)
             let key = parts.year! * 10000 + parts.month! * 100 + parts.day!
             var daysBack = 0
@@ -122,6 +133,14 @@ struct BarBuilder {
             return Int(last.timeIntervalSince1970) + minutes * 60
         }
         let midnight = Int(calendar.startOfDay(for: date).timeIntervalSince1970)
+        if let forexEnd {
+            if interval == .day { return midnight + forexEnd }
+            let cut = stamp - (stamp + zone.secondsFromGMT(for: date)) % 86400 + forexEnd
+            let anchor = stamp >= cut ? cut : cut - 86400
+            // IBKR's native 4h bars follow UTC. Its opening bar can be short.
+            let origin = source == interval ? 0 : anchor
+            return min(anchor + 86400, origin + ((stamp - origin) / interval.seconds + 1) * interval.seconds)
+        }
         let open = market?.open ?? (future ? 510 : 570)
         let close = market?.close ?? (future ? 900 : TradingPeriods.equityClose(date))
         if interval == .day {
@@ -163,7 +182,9 @@ struct BarBuilder {
         result.close = bar.close
         result.mesExpiry = bar.mesExpiry
         result.volume += bar.volume
-        if result.coveredUntil == bar.time { result.coveredUntil = bar.time + source.seconds }
+        if result.coveredUntil == bar.time {
+            result.coveredUntil = forexEnd == nil ? bar.time + source.seconds : (bar.time / source.seconds + 1) * source.seconds
+        }
         current = result
         return result
     }

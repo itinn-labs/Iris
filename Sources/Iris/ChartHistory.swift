@@ -1,10 +1,10 @@
 import Foundation
 
 extension Instrument {
-    // Local date index, with the CME evening session assigned to the next day.
+    // Local date index, with CME and Forex evening sessions assigned to the next day.
     func historyDay(_ stamp: Int) -> Int {
         let offset = zone.secondsFromGMT(for: Date(timeIntervalSince1970: Double(stamp)))
-        return (stamp + offset + (isFuture ? 7 * 3600 : 0)) / 86400
+        return (stamp + offset + tradingDayShift) / 86400
     }
 }
 

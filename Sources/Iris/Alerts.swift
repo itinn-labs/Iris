@@ -71,7 +71,7 @@ struct AlertRule: Codable, Identifiable, Equatable {
     var condition: String {
         switch metric {
         case .indicator, .strategy: signal?.title ?? "Candle alert"
-        case .price: "Price \(upward ? "≥" : "≤") \(priceText(threshold))"
+        case .price: "Price \(upward ? "≥" : "≤") \(Instrument.find(symbol)?.formatPrice(threshold) ?? priceText(threshold))"
         case .movement: "Day \(upward ? "≥ +" : "≤ −")\(priceText(threshold))%"
         }
     }
@@ -115,9 +115,10 @@ struct AlertHit: Identifiable, Codable {
     }
 
     var detail: String {
-        if let event { return "\(event) · \(priceText(price)) · \(rule.source.rawValue)" }
+        let formatted = Instrument.find(rule.symbol)?.formatPrice(price) ?? priceText(price)
+        if let event { return "\(event) · \(formatted) · \(rule.source.rawValue)" }
         let movement = change.map { "  (\($0 > 0 ? "+" : "")\(priceText($0))%)" } ?? ""
-        return "\(priceText(price))\(movement) · \(rule.source.rawValue)"
+        return "\(formatted)\(movement) · \(rule.source.rawValue)"
     }
 }
 

@@ -223,8 +223,8 @@ struct WatchlistPanel: View {
         } label: {
             VStack(spacing: 4) {
                 HStack(spacing: 3) {
-                    Text(row.instrument.symbol).fontWeight(.bold).frame(maxWidth: .infinity, alignment: .leading)
-                    Text(row.price.map(priceText) ?? "—").frame(width: width(.price), alignment: .trailing)
+                    Text(row.instrument.displaySymbol).fontWeight(.bold).frame(maxWidth: .infinity, alignment: .leading)
+                    Text(row.price.map(row.instrument.formatPrice) ?? "—").frame(width: width(.price), alignment: .trailing)
                     Text(change).foregroundStyle(row.change == nil ? Color.secondary : color)
                         .frame(width: width(.change), alignment: .trailing)
                     Text(row.volume.map(volumeText) ?? "—").foregroundStyle(.secondary)

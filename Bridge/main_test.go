@@ -231,6 +231,62 @@ func testSocket(t *testing.T, mode factory) (net.Conn, func(int64, proto.Message
 	return iris, request, send, expect, done, start.GetClientId()
 }
 
+func TestForexChart(t *testing.T) {
+	iris, request, _, expect, _, _ := testSocket(t, nil)
+	fmt.Fprintln(iris, `{"id":1,"symbol":"EURUSD","interval":"5m"}`)
+	expect("contractError")
+	fmt.Fprintln(iris, `{"id":2,"symbol":"AAPL","exchange":"IDEALPRO","interval":"5m"}`)
+	expect("contractError")
+	fmt.Fprintln(iris, `{"id":3,"symbol":"EURUSD","exchange":"IDEALPRO","interval":"5m"}`)
+	expect("contract")
+	request(ib.REQ_CONTRACT_DATA, nil)
+	hist := &pb.HistoricalDataRequest{}
+	request(ib.REQ_HISTORICAL_DATA, hist)
+	verify := func(c *pb.Contract) {
+		t.Helper()
+		if c.GetSecType() != "CASH" || c.GetSymbol() != "EUR" || c.GetCurrency() != "USD" || c.GetExchange() != "IDEALPRO" {
+			t.Fatal(c)
+		}
+	}
+	verify(hist.Contract)
+	if hist.GetWhatToShow() != "MIDPOINT" || !hist.GetKeepUpToDate() || hist.GetUseRTH() {
+		t.Fatal(hist)
+	}
+	request(ib.REQ_MARKET_DATA_TYPE, nil)
+	stream := &pb.MarketDataRequest{}
+	request(ib.REQ_MKT_DATA, stream)
+	verify(stream.Contract)
+	fmt.Fprintln(iris, `{"id":4,"olderFor":3,"before":1798000000}`)
+	request(ib.REQ_HISTORICAL_DATA, hist)
+	verify(hist.Contract)
+	if hist.GetWhatToShow() != "MIDPOINT" || hist.GetKeepUpToDate() {
+		t.Fatal(hist)
+	}
+}
+
+func TestForexBook(t *testing.T) {
+	var out bytes.Buffer
+	p := &chart{query: query{ID: 7, Exchange: "IDEALPRO"}, active: true}
+	f := feed{out: &out, charts: map[int64]*chart{7: p}}
+	for _, tt := range []struct {
+		tick         int64
+		price        float64
+		kind, detail string
+	}{
+		{ib.BID, 1.12343, "fxBid", ""},
+		{ib.ASK, 1.12345, "fxAsk", ""},
+		{ib.BID, -1, "fxBid", ""},
+		{ib.DELAYED_ASK, 1.12346, "fxAsk", "delayed"},
+	} {
+		out.Reset()
+		f.TickPrice(70+quote, tt.tick, tt.price, ib.TickAttrib{})
+		var got event
+		if err := json.Unmarshal(out.Bytes(), &got); err != nil || got.Kind != tt.kind || got.Detail != tt.detail || got.Value != max(0, tt.price) {
+			t.Fatal(got, err)
+		}
+	}
+}
+
 func TestAlertRequestsOnlyStreamingQuotes(t *testing.T) {
 	iris, request, _, expect, _, _ := testSocket(t, nil)
 	fmt.Fprintln(iris, `{"id":7,"symbol":"SPY","interval":"15m","quotesOnly":true}`)

@@ -23,9 +23,17 @@ struct Demo {
     }
 
     private func bucket(_ now: Date, for interval: Interval) -> Int {
-        if !interval.isIntraday { return interval.calendarStart(Int(now.timeIntervalSince1970), zone: instrument.zone) }
         let stamp = Int(now.timeIntervalSince1970)
+        if !interval.isIntraday {
+            return interval.calendarStart(stamp + (instrument.isForex ? instrument.tradingDayShift : 0), zone: instrument.zone)
+        }
         let start = stamp / interval.seconds * interval.seconds
+        if instrument.isForex {
+            let midnight = stamp - (stamp + instrument.zone.secondsFromGMT(for: now)) % 86400
+            let hour = calendar.component(.weekday, from: now) == 1 ? 17 : instrument.sessionEndHour
+            let open = midnight + hour * 3600 + 900
+            return stamp >= open ? max(start, open) : start
+        }
         guard interval == .fourHours else { return start }
         if !instrument.isFuture {
             let midnight = Int(calendar.startOfDay(for: now).timeIntervalSince1970)
@@ -52,6 +60,10 @@ struct Demo {
     mutating func history(at now: Date, close: Double, minimumCount: Int = 0, before: Bool = false) -> [Candle] {
         let midnight = calendar.startOfDay(for: now)
         func skipHistoricalBar(_ date: Date) -> Bool {
+            if instrument.isForex {
+                return interval.isIntraday ? !ForexHours().isOpen(date, for: instrument) :
+                    interval == .day && calendar.isDateInWeekend(date)
+            }
             guard instrument.isFuture && interval.isIntraday else {
                 return interval != .month && date < midnight && calendar.isDateInWeekend(date)
             }
@@ -69,6 +81,10 @@ struct Demo {
             repeat {
                 if !interval.isIntraday {
                     earlier = calendar.date(byAdding: interval.calendarUnit, value: -1, to: earlier)!
+                } else if instrument.isForex {
+                    let stamp = Int(earlier.timeIntervalSince1970)
+                    let priorEnd = Date(timeIntervalSince1970: Double(stamp / unit.seconds * unit.seconds - 1))
+                    earlier = Date(timeIntervalSince1970: Double(bucket(priorEnd, for: unit)))
                 } else {
                     earlier.addTimeInterval(-Double(unit.seconds))
                 }
@@ -78,7 +94,10 @@ struct Demo {
         if before {
             seed &+= UInt64(bitPattern: Int64(date.timeIntervalSince1970))
             date = previous(date)
+        } else if instrument.isForex && skipHistoricalBar(date) {
+            date = previous(date)
         }
+        let currentDay = instrument.historyDay(Int(date.timeIntervalSince1970))
         var price = before ? close : instrument.demoPrice
         var result = [Candle]()
         // Keep at least a full trading day available for intraday highs and lows.
@@ -92,7 +111,7 @@ struct Demo {
             if result.count >= count && date < midnight && result.last?.time != stamp { break }
             let daily = !interval.isIntraday && date < midnight
             let step = max(instrument.tick, instrument.demoPrice * (daily ? 0.015 : 0.00028))
-            let minutes = sample == 0 ? min(unit.minutes, Int(now.timeIntervalSince(date)) / 60 + 1) : unit.minutes
+            let minutes = sample == 0 ? max(1, min(unit.minutes, Int(now.timeIntervalSince(date)) / 60 + 1)) : unit.minutes
             let end = sample == 0 ? close : price
             var high = max(price, end), low = min(price, end), volume = 0.0
             for _ in 0..<(daily ? 1 : minutes) {
@@ -106,7 +125,8 @@ struct Demo {
                 price = open
                 sample += 1
             }
-            if date >= midnight { reference = price }
+            if instrument.isForex { volume = 0 }
+            if instrument.isForex && interval.isIntraday ? instrument.historyDay(stamp) == currentDay : date >= midnight { reference = price }
             if let newer = result.last, newer.time == stamp {
                 result[result.count - 1] = Candle(time: stamp, open: price, high: max(high, newer.high),
                                                   low: min(low, newer.low), close: newer.close, volume: volume + newer.volume)
@@ -119,6 +139,7 @@ struct Demo {
     }
 
     mutating func tick(at now: Date, last: Candle) -> Candle {
+        if instrument.isForex && !ForexHours().isOpen(now, for: instrument) { return last }
         let time = bucket(now, for: interval)
         var bar = time == last.time ? last : Candle(time: time, open: last.close, high: last.close,
                                                    low: last.close, close: last.close, volume: 0)
@@ -126,7 +147,7 @@ struct Demo {
         bar.close = max(instrument.tick, rounded(last.close + move))
         bar.high = max(bar.high, bar.close)
         bar.low = min(bar.low, bar.close)
-        bar.volume += (1 + random() * 35).rounded()
+        if !instrument.isForex { bar.volume += (1 + random() * 35).rounded() }
         return bar
     }
 }

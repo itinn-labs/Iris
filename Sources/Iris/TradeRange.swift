@@ -7,16 +7,19 @@ struct AccountTrade: Equatable {
     var pnl: Double?
     var closedSize: Double?
     var averageEntry: Double?
+    var pips: String?
 
     var summary: String {
         let side = entry.buy ? "▲" : "▼"
         let basis = averageEntry != nil || entry.reported == "Average" ? "avg " : ""
-        let end = exit.map { priceText($0.price) } ?? "Open"
+        let format = entry.contract.instrument?.formatPrice ?? priceText
+        let end = exit.map { format($0.price) } ?? "Open"
         let value = pnl.map { ($0 > 0 ? "+" : "") + priceText($0 == 0 ? 0 : $0) } ?? "—"
         let broker = entry.contract.practiceSource == nil
         let source = broker ? (entry.paper == true ? "IB Paper" : "IB") : "Iris"
         let unit = broker ? "P&L" : entry.contract.currency
-        return "\(source) \(side) \(basis)\(priceText(averageEntry ?? entry.price)) → \(end)  ·  \(value) \(unit)"
+        let move = pips.map { $0 + "  ·  " } ?? ""
+        return "\(source) \(side) \(basis)\(format(averageEntry ?? entry.price)) → \(end)  ·  \(move)\(value) \(unit)"
     }
 
     func details(zone: TimeZone) -> [String] {
@@ -32,7 +35,7 @@ struct AccountTrade: Equatable {
                     "\(start) \(priceText(entry.price))  ·  \(stamp(entry))", status]
         }
         let status = exit.map { "\($0.reported) · \(stamp($0)) · Net" } ?? "Open · Gross P&L"
-        let levels = TradeRange.levels(entry: entry.price, stop: stop, target: target)
+        let levels = TradeRange.levels(entry: entry.price, stop: stop, target: target, instrument: entry.contract.instrument)
         return ["Iris Paper  ·  \(entry.buy ? "Long" : "Short")  ·  \(stamp(entry))", summary, levels, status]
     }
 }
@@ -44,8 +47,9 @@ struct TradeRange {
     let stopY, targetY: CGFloat?
     let spacing: CGFloat
 
-    static func levels(entry: Double, stop: Double?, target: Double?) -> String {
-        var text = "TP " + (target.map(priceText) ?? "—") + "   SL " + (stop.map(priceText) ?? "—")
+    static func levels(entry: Double, stop: Double?, target: Double?, instrument: Instrument? = nil) -> String {
+        let format = instrument?.formatPrice ?? priceText
+        var text = "TP " + (target.map(format) ?? "—") + "   SL " + (stop.map(format) ?? "—")
         if let stop, let target, (target - entry) * (entry - stop) > 0 {
             text += "   R:R 1:" + priceText(abs((target - entry) / (entry - stop)))
         }

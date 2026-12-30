@@ -9,6 +9,9 @@ struct BrokerListing: Decodable, Hashable {
     var title: String { local.isEmpty ? symbol : local }
 
     var instrument: Instrument? {
+        if kind == "CASH", practiceSource != nil, venue == "IDEALPRO", let pair = Instrument.find(symbol), pair.isForex {
+            return pair
+        }
         if kind == "FUT", symbol == "MES", currency == "USD", Int(expiry) != nil { return .find("MES") }
         guard kind == "STK" else { return nil }
         if let market = EuropeanMarket(rawValue: venue), market.currency == currency {
@@ -19,6 +22,7 @@ struct BrokerListing: Decodable, Hashable {
     }
 
     func matches(_ chart: Instrument, expiry month: Int?) -> Bool {
+        if chart.isForex && (practiceSource == nil || kind != "CASH") { return false }
         guard instrument?.id == chart.id else { return false }
         return !chart.isFuture || (practiceSource == .demo && month == nil) || (month != nil && Int(expiry) == month)
     }
@@ -179,6 +183,8 @@ struct AccountOverlay: Equatable {
     var fills: [BrokerFill] = []
     var focus: BrokerFill?
     var editable: ChartExitPosition?
+    var pendingLimit: ChartLimit?
+    var exitEstimate: ChartExitEstimate?
     var accountTrades: [AccountTrade] = []
 }
 

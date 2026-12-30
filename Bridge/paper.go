@@ -243,7 +243,7 @@ func (d *paperDesk) command(q query, b []byte) {
 }
 
 func (t ticket) request() *ib.Contract {
-	if !paperSymbol.MatchString(t.Symbol) {
+	if !paperSymbol.MatchString(t.Symbol) || majorPair(t.Symbol) {
 		return nil
 	}
 	c := ib.NewContract()

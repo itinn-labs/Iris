@@ -30,7 +30,7 @@ struct DrawingScale {
     func position(_ stamp: Int) -> CGFloat {
         var time = stamp
         if !interval.isIntraday {
-            time = interval.calendarStart(stamp, zone: instrument.zone, cmeSession: instrument.isFuture)
+            time = interval.calendarStart(stamp + (instrument.isForex ? instrument.tradingDayShift : 0), zone: instrument.zone, cmeSession: instrument.isFuture)
         }
         let count = bars.count
         func stampAt(_ i: Int) -> Int { bars[i].time }
@@ -67,7 +67,8 @@ struct DrawingScale {
 
     private func anchor(at i: Int, y: CGFloat, snap: Bool) -> DrawingAnchor {
         let price = top - range * (y - area.minY) / area.height
-        var rounded = (price / instrument.tick).rounded() * instrument.tick
+        let ticks = (1 / instrument.tick).rounded()
+        var rounded = (price * ticks).rounded() / ticks
         if snap, bars.indices.contains(i) {
             let b = bars[i]
             rounded = [b.open, b.high, b.low, b.close].min { abs($0 - price) < abs($1 - price) }!
@@ -145,7 +146,7 @@ struct DrawingShape {
         var text = item.label
         var secondLine: String?
         if item.isLevel {
-            text = (text.isEmpty ? "" : text + "  ·  ") + priceText(item.start.price)
+            text = (text.isEmpty ? "" : text + "  ·  ") + scale.instrument.formatPrice(item.start.price)
         } else if item.tool == .measure {
             let candles = scale.candleDistance(from: first.x, to: last.x)
             let measurement = item.measurement(instrument: scale.instrument, candles: candles)

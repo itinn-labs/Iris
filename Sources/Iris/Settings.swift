@@ -141,10 +141,10 @@ final class AppSettings {
 extension MarketStore {
     func menuBarTitle(at now: Date, showChange: Bool = false, showSymbol: Bool = true, dark: Bool = false) -> NSAttributedString {
         let quote = menuBarQuote(at: now)
-        let title = NSMutableAttributedString(string: showSymbol ? instrument.symbol : "")
+        let title = NSMutableAttributedString(string: showSymbol ? instrument.displaySymbol : "")
         if let price = quote.price {
             let unit = instrument.market.map { $0.currency == "EUR" ? "€" : "CHF " } ?? ""
-            title.append(NSAttributedString(string: (showSymbol ? " " : "") + unit + priceText(price)))
+            title.append(NSAttributedString(string: (showSymbol ? " " : "") + unit + instrument.formatPrice(price)))
             if showChange, let base = previousClose, base > 0 {
                 let change = (price - base) / base * 100
                 let sign = change > 0 ? "+" : change < 0 ? "−" : ""

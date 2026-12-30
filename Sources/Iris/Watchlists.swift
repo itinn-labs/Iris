@@ -137,13 +137,13 @@ struct WatchQuote: Identifiable {
         if let price, let previous, previous > 0 { change = (price - previous) / previous * 100 }
         else { change = nil }
         guard let last = bars.last, interval.isIntraday else {
-            volume = interval == .day ? bars.last?.volume : nil
+            volume = !instrument.isForex && interval == .day ? bars.last?.volume : nil
             closes = []
             return
         }
         let day = instrument.historyDay(last.time)
         let session = bars.reversed().prefix { instrument.historyDay($0.time) == day }
-        volume = session.reduce(0) { $0 + $1.volume }
+        volume = instrument.isForex ? nil : session.reduce(0) { $0 + $1.volume }
         closes = session.reversed().map(\.close)
     }
 
