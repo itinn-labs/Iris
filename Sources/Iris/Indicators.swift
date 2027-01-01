@@ -18,7 +18,48 @@ struct VolumeSettings: Codable, Equatable {
     func opacityPercent(dark: Bool) -> Int { opacity ?? (dark ? 32 : 25) }
 }
 
+enum NativeIndicator: String, CaseIterable, Codable {
+    case sessions, highLow, volume, ribbon, hull, vwap, rsi, wave
+
+    var title: String {
+        switch self {
+        case .sessions: "Sessions"
+        case .highLow: "High & Low"
+        case .volume: "Volume"
+        case .ribbon: "MA Ribbon"
+        case .hull: "Hull"
+        case .vwap: "VWAP"
+        case .rsi: "RSI"
+        case .wave: "WaveTrend"
+        }
+    }
+
+    var enabled: WritableKeyPath<Indicators, Bool> {
+        switch self {
+        case .sessions: \.sessions
+        case .highLow: \.highLow
+        case .volume: \.volume
+        case .ribbon: \.ribbon
+        case .hull: \.hull
+        case .vwap: \.vwap
+        case .rsi: \.rsi
+        case .wave: \.waveTrend
+        }
+    }
+
+    var pane: OscillatorPane? {
+        switch self {
+        case .rsi: .rsi
+        case .wave: .wave
+        default: nil
+        }
+    }
+}
+
 struct Indicators: Codable, Equatable {
+    var studies = [StudyInstance]()
+    var hiddenNative = Set<NativeIndicator>()
+    var paneOrder = [OscillatorPane]()
     var hours = IndicatorSessions()
     var sessions = true
     var highLow = true
@@ -37,6 +78,7 @@ struct Indicators: Codable, Equatable {
     var wave = WaveTrend.indicatorDefaults
 
     var needsRegular: Bool {
+        studies.contains { $0.enabled && $0.session == .regular } ||
         (highLow && hours.highLow == .regular) ||
         (ribbon && hours.ribbon == .regular && averages.contains(where: \.enabled)) ||
         (hull && hours.hull == .regular) ||
@@ -44,9 +86,12 @@ struct Indicators: Codable, Equatable {
         (rsi && hours.rsi == .regular) ||
         (waveTrend && wave.session == .regular)
     }
-    var count: Int { [sessions, highLow, volume, rsi, ribbon, vwap, hull, waveTrend].filter { $0 }.count }
+    var count: Int { [sessions, highLow, volume, rsi, ribbon, vwap, hull, waveTrend].filter { $0 }.count + studies.filter(\.enabled).count }
 
     mutating func clear() {
+        studies.removeAll()
+        hiddenNative.removeAll()
+        paneOrder.removeAll()
         sessions = false
         highLow = false
         volume = false
@@ -56,12 +101,49 @@ struct Indicators: Codable, Equatable {
         hull = false
         waveTrend = false
     }
+
+    func contains(_ item: NativeIndicator) -> Bool {
+        self[keyPath: item.enabled] || hiddenNative.contains(item)
+    }
+
+    mutating func setVisible(_ item: NativeIndicator, _ visible: Bool) {
+        self[keyPath: item.enabled] = visible
+        if visible { hiddenNative.remove(item) } else { hiddenNative.insert(item) }
+    }
+
+    mutating func remove(_ item: NativeIndicator) {
+        self[keyPath: item.enabled] = false
+        hiddenNative.remove(item)
+        if let pane = item.pane { paneOrder.removeAll { $0 == pane } }
+    }
+
+    // Keep hidden panes in the editor. The renderer passes only panes that have data.
+    var chartPanes: [OscillatorPane] {
+        let studies = studies.filter(\.inPane).map { OscillatorPane.study($0.id) }
+        return orderedPanes(studies + NativeIndicator.allCases.filter { contains($0) }.compactMap(\.pane))
+    }
+
+    func orderedPanes(_ available: [OscillatorPane]) -> [OscillatorPane] {
+        guard !paneOrder.isEmpty else { return available }
+        var remaining = Set(available)
+        return paneOrder.filter { remaining.remove($0) != nil } + available.filter { remaining.contains($0) }
+    }
+
+    mutating func movePane(_ pane: OscillatorPane, by offset: Int) {
+        var order = chartPanes
+        guard let index = order.firstIndex(of: pane), order.indices.contains(index + offset) else { return }
+        order.swapAt(index, index + offset)
+        paneOrder = order
+    }
 }
 
 extension Indicators {
     // Older presets should open with exactly the indicators that were saved.
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
+        studies = try values.decodeIfPresent([StudyInstance].self, forKey: .studies) ?? []
+        hiddenNative = try values.decodeIfPresent(Set<NativeIndicator>.self, forKey: .hiddenNative) ?? []
+        paneOrder = try values.decodeIfPresent([OscillatorPane].self, forKey: .paneOrder) ?? []
         hours = try values.decodeIfPresent(IndicatorSessions.self, forKey: .hours) ?? IndicatorSessions()
         sessions = try values.decode(Bool.self, forKey: .sessions)
         highLow = try values.decode(Bool.self, forKey: .highLow)
@@ -83,6 +165,7 @@ extension Indicators {
 @Observable @MainActor
 final class PresetLibrary {
     private let defaults: UserDefaults
+    let shelf: StudyShelf
     var strategies: [String: StrategyConfiguration] {
         didSet { defaults.set(try? JSONEncoder().encode(strategies), forKey: "strategyPresets") }
     }
@@ -92,6 +175,7 @@ final class PresetLibrary {
 
     init(defaults: UserDefaults) {
         self.defaults = defaults
+        shelf = StudyShelf(defaults: defaults)
         strategies = defaults.data(forKey: "strategyPresets").flatMap {
             try? JSONDecoder().decode([String: StrategyConfiguration].self, from: $0)
         } ?? [:]
@@ -108,9 +192,11 @@ final class ChartPresets {
     var saved: [String: Indicators] { library.saved }
     @ObservationIgnored var onChange: (() -> Void)?
     @ObservationIgnored var onHoursChange: (() -> Void)?
+    @ObservationIgnored var onStudiesChange: (() -> Void)?
     var current: Indicators {
         didSet {
             if oldValue.needsRegular != current.needsRegular || oldValue.waveTrend != current.waveTrend { onHoursChange?() }
+            if oldValue.studies != current.studies { onStudiesChange?() }
             if let onChange { onChange() }
             else { defaults.set(try? JSONEncoder().encode(current), forKey: "chartIndicators") }
         }
@@ -151,6 +237,16 @@ enum PriceSource: String, Codable, CaseIterable {
 }
 
 struct RSISettings: Codable, Equatable {
+    static func color(_ key: String, dark: Bool) -> Int {
+        switch key {
+        case "strength", "background": dark ? 0xb697ff : 0x7e57c2
+        case "signal": dark ? 0xe9ebf2 : 0x111111
+        case "overbought", "highFill": 0x4caf50
+        case "oversold", "lowFill": 0xf23645
+        default: dark ? 0xa2adbf : 0x637084
+        }
+    }
+
     var length = 14
     var source = PriceSource.close
     var showEMA = true

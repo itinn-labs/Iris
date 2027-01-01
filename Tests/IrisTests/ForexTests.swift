@@ -59,8 +59,9 @@ private func fxDate(_ stamp: String) -> Date {
     store.receive(BrokerEvent(id: id, kind: "fxAsk", value: 1.12348), now: now.addingTimeInterval(95))
     #expect(store.practiceQuote(at: now.addingTimeInterval(95)) == nil)
     tick("fxAsk", 1.12345)
-    tick("fxHours", detail: "20261228:1715-20261229:0900;20261229:1715-20261230:1700")
-    #expect(store.quotes(at: fxDate("2026-12-29T14:01:00Z")) == "Closed")
+    store.receive(BrokerEvent(id: id, kind: "marketHours", detail: "20261228:1715-20261229:0900;20261229:1715-20261230:1700",
+                              zone: "US/Eastern"), now: now)
+    #expect(store.quotes(at: fxDate("2026-12-29T14:01:00Z")) == "Market closed")
     tick("fxBid")
     #expect(store.price == nil && store.alertQuote(at: now) == nil)
     tick("fxBid", 1.12341, detail: "delayed")
@@ -184,4 +185,68 @@ private func fxDate(_ stamp: String) -> Date {
             #expect(plot.indicators.volume && plot.indicators.vwap)
         }
     }
+}
+
+@Test @MainActor func scheduledMarketClosureAndReopen() throws {
+    let suite = UUID().uuidString
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    let store = MarketStore(defaults: defaults)
+    defer { store.stop(); defaults.removePersistentDomain(forName: suite) }
+    store.select(try #require(Instrument.find("MES")), .five)
+    store.beginConnection()
+    let now = fxDate("2027-01-01T19:47:00Z")
+    store.receive(BrokerEvent(kind: "ready"), now: now)
+    let id = store.requestID
+    let bar = Candle(time: Int(fxDate("2026-12-31T21:55:00Z").timeIntervalSince1970),
+                     open: 100, high: 101, low: 99, close: 100, volume: 5)
+    store.receive(BrokerEvent(id: id, kind: "history", bars: [bar]), now: now)
+    let calendar = BrokerEvent(id: id, kind: "marketHours",
+        detail: "20270101:CLOSED;20270102:CLOSED;20270103:1700-20270104:1600;20270104:1700-20270105:1600", zone: "US/Central")
+    store.receive(calendar, now: now)
+    let later = now.addingTimeInterval(30)
+    #expect(store.status(at: later) == "Market closed")
+    #expect(store.freshnessNote(at: later)?.contains("Next session") == true)
+    #expect(store.menuBarQuote(at: later).price == 100)
+    #expect(store.menuBarQuote(at: later).status == "Market closed")
+    #expect(store.watchQuote(at: later).status == "Market closed")
+    #expect(store.scanSample(at: later, hours: []).origin == nil)
+    #expect(store.alertQuote(at: later) == nil && store.practiceQuote(at: later) == nil)
+    #expect(store.candleSecondsLeft(at: later) == nil && store.timestamp == Date(timeIntervalSince1970: Double(bar.time)))
+    let open = fxDate("2027-01-03T23:00:00Z")
+    #expect(store.status(at: open.addingTimeInterval(-1)) == "Market closed")
+    #expect(store.status(at: open).contains("Stale"))
+    #expect(store.status(at: fxDate("2027-01-04T22:15:00Z")) == "Market closed")
+    store.receive(BrokerEvent(id: id, kind: "quoteError", detail: "IBKR 354"), now: later)
+    #expect(store.status(at: later).contains("IBKR 354"))
+    store.receive(BrokerEvent(kind: "disconnect"))
+    #expect(store.status(at: later).contains("Disconnected"))
+    store.select(try #require(Instrument.find("QQQ")), .five)
+    store.beginConnection()
+    store.receive(BrokerEvent(kind: "ready"), now: later)
+    store.receive(calendar, now: later)
+    #expect(store.quotes(at: later) != "Market closed")
+}
+
+@Test func exchangeCalendarsRespectZonesAndCoverage() throws {
+    let qqq = try #require(Instrument.find("QQQ"))
+    let eastern = try #require(TimeZone(identifier: "US/Eastern"))
+    let hours = try #require(MarketHours(";20261231:2100-20270101:0000;20270103:2100-20270104:2000", zone: eastern))
+    let holiday = fxDate("2027-01-01T05:00:00Z")
+    #expect(hours.isClosed(holiday, for: qqq))
+    #expect(!hours.isClosed(holiday.addingTimeInterval(-1), for: qqq))
+    #expect(hours.nextOpen(after: holiday) == fxDate("2027-01-04T02:00:00Z"))
+    #expect(!hours.isClosed(fxDate("2027-01-07T05:00:00Z"), for: qqq))
+    #expect(!hours.isClosed(fxDate("2026-12-31T14:00:00Z"), for: qqq))
+    let early = try #require(MarketHours("20271126:0400-20271126:1300;20271127:CLOSED", zone: eastern))
+    #expect(early.isClosed(fxDate("2027-11-26T18:00:00Z"), for: qqq))
+    #expect(early.isClosed(fxDate("2027-11-28T04:59:00Z"), for: qqq))
+    #expect(!early.isClosed(fxDate("2027-11-28T05:00:00Z"), for: qqq))
+    let sunday = try #require(MarketHours("20270314:CLOSED;20270315:0400-20270315:2000", zone: eastern))
+    #expect(sunday.nextOpen(after: fxDate("2027-03-14T08:30:00Z")) == fxDate("2027-03-15T08:00:00Z"))
+    let oneDay = try #require(MarketHours("20270101:CLOSED;", zone: eastern))
+    #expect(oneDay.isClosed(holiday, for: qqq))
+    #expect(oneDay.nextOpen(after: holiday) == nil)
+    #expect(MarketHours("20270101:CLOSED;invalid", zone: eastern) == nil)
+    #expect(MarketHours("", zone: eastern) == nil)
+    #expect(MarketHours("20270101:2100-20270101:2000", zone: eastern) == nil)
 }

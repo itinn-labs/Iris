@@ -100,3 +100,61 @@ struct SessionBars {
                          breaks: breaks, risingColor: line.risingColor, projectedColors: colors)
     }
 }
+
+// IBKR TradingHours uses exchange-local dates. A futures session can start the
+// evening before its trading day. Explicit CLOSED days can precede every session.
+struct MarketHours {
+    private(set) var sessions: [Range<Int>] = []
+    private var coverage: Range<Int>?
+
+    init() {}
+
+    init?(_ detail: String, zone: TimeZone) {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = zone
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = zone
+        formatter.dateFormat = "yyyyMMdd:HHmm"
+        var start: Date?
+        var end: Date?
+        for part in detail.split(whereSeparator: { $0 == ";" || $0 == "," }) {
+            let from: Date
+            if part.hasSuffix(":CLOSED") {
+                guard part.count == 15, let day = formatter.date(from: part.prefix(8) + ":0000") else { return nil }
+                from = day
+            } else {
+                let pair = part.split(separator: "-")
+                guard pair.count == 2, pair.allSatisfy({ $0.count == 13 }),
+                      let open = formatter.date(from: String(pair[0])), let close = formatter.date(from: String(pair[1])),
+                      open < close else { return nil }
+                // A leading overnight record can omit the prior evening's still-active session.
+                if start == nil, !calendar.isDate(open, inSameDayAs: close), calendar.component(.weekday, from: open) != 1 {
+                    start = open
+                }
+                from = open
+                sessions.append(Int(open.timeIntervalSince1970)..<Int(close.timeIntervalSince1970))
+            }
+            let day = calendar.startOfDay(for: from)
+            if start == nil { start = day }
+            guard let tomorrow = calendar.date(byAdding: .day, value: 1, to: day) else { return nil }
+            if let end, tomorrow < end { return nil }
+            end = tomorrow
+        }
+        guard let start, let end else { return nil }
+        coverage = Int(start.timeIntervalSince1970)..<Int(end.timeIntervalSince1970)
+    }
+
+    func isClosed(_ now: Date, for instrument: Instrument) -> Bool {
+        let stamp = Int(now.timeIntervalSince1970)
+        if sessions.contains(where: { $0.contains(stamp) }) { return false }
+        if coverage?.contains(stamp) == true { return true }
+        return instrument.isForex && !ForexHours().isOpen(now, for: instrument)
+    }
+
+    func nextOpen(after now: Date) -> Date? {
+        let stamp = Int(now.timeIntervalSince1970)
+        guard coverage?.contains(stamp) == true, let next = sessions.first(where: { $0.lowerBound > stamp }) else { return nil }
+        return Date(timeIntervalSince1970: Double(next.lowerBound))
+    }
+}

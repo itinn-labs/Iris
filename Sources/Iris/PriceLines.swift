@@ -92,6 +92,7 @@ struct PriceLine {
     var risingColor: Int?
     var projectedColors: [Int]?
     var session: TradingHours?
+    var dashed = false
 
     func color(at i: Int) -> Int {
         if let projectedColors { return projectedColors[i] }
@@ -129,7 +130,7 @@ extension Indicators {
         if hull { add(hours.hull, hullSettings.line) }
         if ribbon {
             for average in averages where average.enabled {
-                add(hours.ribbon) { PriceLine(title: average.title, color: average.color, values: average.calculate($0)) }
+                add(hours.ribbon) { PriceLine(title: average.title, color: average.color, values: StudyEngine.average(average, $0)) }
             }
         }
         if vwap, let periods {

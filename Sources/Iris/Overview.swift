@@ -297,11 +297,11 @@ private struct OverviewTile<Reorder: Gesture>: View {
                     if let midpoint = store.midpoint {
                         Text("MID").font(.system(size: 9, weight: .bold))
                             .foregroundStyle(midpoint.status(at: context.date) == "Live mid" && store.candleRefreshError == nil ? Color.green : .orange)
+                    } else if value == "Market closed" || value == "Quiet" || value == "Quiet · No new bars" {
+                        Image(systemName: "clock").foregroundStyle(.secondary)
                     } else if symbol.isForex && store.source == .connected {
                         Text("MID").font(.system(size: 9, weight: .bold))
                             .foregroundStyle(warning ? Color.orange : Color.green)
-                    } else if value == "Quiet" || value == "Quiet · No new bars" {
-                        Image(systemName: "clock").foregroundStyle(.secondary)
                     } else if warning {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .foregroundStyle(store.source == .offline ? Color.red : Color.orange)

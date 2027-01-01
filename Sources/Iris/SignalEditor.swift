@@ -3,6 +3,7 @@ import SwiftUI
 extension SignalAlert {
     @MainActor static func snapshot(_ store: MarketStore) -> Self {
         var studies = store.presets.current
+        studies.studies.removeAll()
         var emas = studies.averages.filter { $0.kind == .ema && $0.enabled }
         emas += studies.averages.filter { $0.kind == .ema && !$0.enabled }
         for average in MovingAverage.defaults where average.kind == .ema && emas.count < 2 {
@@ -17,10 +18,12 @@ extension SignalAlert {
 
     mutating func select(_ event: Kind, item: Instrument, chartHours: TradingHours) {
         kind = event
+        if event != .custom { reference = nil }
         direction = .either
         minimum = 0
         let choice: SessionChoice
         switch event {
+        case .custom: choice = reference?.instance.session ?? .chart
         case .rsiHigh, .rsiLow: choice = indicators.hours.rsi
         case .priceEMA, .emaPair: choice = indicators.hours.ribbon
         case .vwap: choice = indicators.hours.vwap
@@ -60,7 +63,15 @@ struct SignalEditor: View {
                 }
             }.labelsHidden()
         }
-        if signal.kind.strategy {
+        if signal.kind == .custom {
+            GridRow {
+                Text("Output")
+                StudyOutputMenu(model: model, label: signal.reference?.title ?? "Choose output", signals: true) { ref in
+                    signal.reference = ref
+                    signal.select(.custom, item: item, chartHours: chartHours)
+                }
+            }
+        } else if signal.kind.strategy {
             GridRow {
                 Text("Preset")
                 Menu(signal.preset) {
@@ -113,11 +124,13 @@ struct SignalEditor: View {
                 }
             }.labelsHidden()
         }
-        GridRow {
-            Text("Direction")
-            Picker("Direction", selection: $signal.direction) {
-                ForEach(SignalAlert.Direction.allCases, id: \.self) { Text(signal.directionLabel($0)).tag($0) }
-            }.labelsHidden().pickerStyle(.segmented)
+        if signal.kind != .custom {
+            GridRow {
+                Text("Direction")
+                Picker("Direction", selection: $signal.direction) {
+                    ForEach(SignalAlert.Direction.allCases, id: \.self) { Text(signal.directionLabel($0)).tag($0) }
+                }.labelsHidden().pickerStyle(.segmented)
+            }
         }
         GridRow {
             Text("Frequency")

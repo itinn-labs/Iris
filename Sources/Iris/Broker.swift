@@ -11,6 +11,7 @@ struct BrokerEvent: Decodable, Sendable {
     var id = 0
     var kind: String
     var detail: String?
+    var zone: String?
     var value: Double?
     var bars: [Candle]?
     var symbols: [SymbolMatch]?

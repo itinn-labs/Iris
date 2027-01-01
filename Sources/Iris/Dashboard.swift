@@ -202,7 +202,12 @@ struct Dashboard: View {
 
     private var quickHeight: CGFloat {
         let indicators = store.presets.current
-        return 412 + (indicators.rsi ? 68 : 0) + (indicators.waveTrend || store.simulation?.indicators.wave?.showPane == true ? 80 : 0)
+        let extra = indicators.studies.filter {
+            $0.enabled && ($0.visibility == nil || $0.visibility == store.interval) && $0.inPane
+        }.count
+        let wave = indicators.waveTrend || store.simulation?.indicators.wave?.showPane == true
+        let height: CGFloat = 412 + (indicators.rsi ? 68 : 0) + (wave ? 80 : 0) + 68 * CGFloat(extra)
+        return min(height, max(412, (NSScreen.main?.visibleFrame.height ?? 900) - 96))
     }
 
     private var chart: some View {
@@ -292,7 +297,7 @@ struct Dashboard: View {
             .popover(isPresented: $indicators, arrowEdge: .bottom) {
                 IndicatorPanel(presets: store.presets, instrument: overview ? model.current.overviewControls.instrument : instrument,
                                interval: store.interval,
-                               chartHours: store.chartHours, compact: compact || overview || (windowPane == nil && model.current.layout != .single), overview: overview)
+                               chartHours: store.chartHours, compact: compact || overview || (windowPane == nil && model.current.layout != .single), overview: overview, model: model)
             }
             if !compact && !overview {
                 Button { strategies.toggle() } label: {
@@ -449,7 +454,7 @@ struct Dashboard: View {
             let fullStatus = store.status(at: context.date)
             let status = compact ? String(fullStatus.trimmingPrefix("MarketData.app · ")) : fullStatus
             HStack(spacing: compact ? 7 : 10) {
-                if status == "Quiet" || status == "Quiet · No new bars" {
+                if status == "Market closed" || status == "Quiet" || status == "Quiet · No new bars" {
                     Image(systemName: "clock").foregroundStyle(.secondary)
                 } else {
                     Circle().fill(status == "Live" ? Color.green : store.source == .offline ? .red : .orange)

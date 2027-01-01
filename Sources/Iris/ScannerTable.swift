@@ -64,10 +64,14 @@ struct ScannerTable: NSViewRepresentable {
                 let key = keys[i]
                 let title = i == 0 ? "Symbol" : i == 1 ? "Feed" : columns[i-2].title
                 let field = i < 2 ? nil : columns[i-2].field
-                let width: CGFloat = i == 0 ? 96 : i == 1 ? 92 : field == .trend ? 58 : field == .signal ? 146 : field == .wave ? 96 : 78
+                let width: CGFloat = i == 0 ? 96 : i == 1 ? 92 : field == .trend ? 58 : field == .signal ? 146 : field == .wave ? 96 : field == .custom ? 204 : 78
                 column.width = input.layout.widths[key] ?? width
                 column.title = title + (input.layout.sort == key ? input.layout.ascending ? " ↑" : " ↓" : "")
                 column.headerCell.alignment = i < 2 ? .left : field == .trend ? .center : .right
+                if i >= 2, let ref = columns[i-2].reference {
+                    column.headerToolTip = "\(columns[i-2].frame.rawValue) · \(ref.detail) · Click to sort"
+                    continue
+                }
                 column.headerToolTip = i == 1 ? "Only fresh IBKR or simulated observations can match" :
                     "Click to sort by " + title + " · Drag the divider to resize"
             }
@@ -134,7 +138,7 @@ struct ScannerTable: NSViewRepresentable {
                 text.stringValue = row.status == "Simulated data" ? "Demo" : row.status
                 text.textColor = row.origin == nil ? .systemOrange : .secondaryLabelColor
                 text.font = .systemFont(ofSize: 11, weight: .medium)
-            } else if let field, let value = row.value(field.field, field.frame) {
+            } else if let field, let value = row.value(field.field, field.frame, field.reference) {
                 switch field.field {
                 case .price: text.stringValue = row.item.formatPrice(value)
                 case .change: text.stringValue = (value > 0 ? "+" : "") + row.item.formatPrice(value)

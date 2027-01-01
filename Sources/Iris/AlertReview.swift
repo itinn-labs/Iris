@@ -88,6 +88,14 @@ struct AlertReview: View {
         if let spec = hit.rule.signal, !spec.kind.strategy {
             studies.hours = IndicatorSessions()
             switch spec.kind {
+            case .custom:
+                if var instance = spec.reference?.instance {
+                    instance.enabled = true
+                    instance.visibility = nil
+                    instance.session = .chart
+                    if let key = spec.reference?.output { instance.hidden.remove(key) }
+                    studies.studies = [instance]
+                }
             case .rsiHigh, .rsiLow: studies.rsi = true
             case .waveCross, .waveSetup:
                 studies.waveTrend = true

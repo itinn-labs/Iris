@@ -88,6 +88,7 @@ type event struct {
 	ID        int64         `json:"id"`
 	Kind      string        `json:"kind"`
 	Detail    string        `json:"detail,omitempty"`
+	Zone      string        `json:"zone,omitempty"`
 	Value     float64       `json:"value,omitempty"`
 	Bars      []candle      `json:"bars,omitempty"`
 	Symbols   []symbolMatch `json:"symbols,omitempty"`
@@ -113,6 +114,7 @@ const (
 	quote
 	snapshot
 	symbols
+	calendar
 )
 
 type feed struct {
@@ -128,14 +130,16 @@ type feed struct {
 
 type chart struct {
 	query
-	contract  *ib.Contract
-	active    bool
-	completed bool
-	bars      []candle
-	zone      *time.Location
-	book      [4]float64 // IB tick types 0 through 3 are bid/ask sizes and prices.
-	bookSent  time.Time
-	feedType  int64
+	contract         *ib.Contract
+	active           bool
+	completed        bool
+	bars             []candle
+	zone             *time.Location
+	hours, hoursZone string
+	nextCalendar     time.Time
+	book             [4]float64 // IB tick types 0 through 3 are bid/ask sizes and prices.
+	bookSent         time.Time
+	feedType         int64
 }
 
 func (f *feed) send(e event) {
@@ -293,9 +297,9 @@ func (f *feed) subscribe(q query) {
 		}
 		p.zone, _ = time.LoadLocation(zone)
 		p.contract = c
-		if fx && !q.Preload {
+		if !q.Preload && (fx || !q.QuotesOnly) {
 			// Optional session calendar. Quotes and history never wait for it.
-			f.client.ReqContractDetails(q.ID*10+lookup, c)
+			f.client.ReqContractDetails(q.ID*10+calendar, c)
 		}
 		f.start(p)
 	}
@@ -305,15 +309,21 @@ func (f *feed) ContractDetails(id int64, details *ib.ContractDetails) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	p := f.charts[id/10]
-	if p == nil || id%10 != lookup {
+	if p == nil {
 		return
 	}
 	c := details.Contract
-	if p.Exchange == "IDEALPRO" {
-		if c.SecType == "CASH" && c.Symbol+c.Currency == p.Symbol &&
-			(details.TimeZoneID == "US/Eastern" || details.TimeZoneID == "America/New_York") {
-			f.send(event{ID: p.ID, Kind: "fxHours", Detail: details.TradingHours})
+	if id%10 == calendar {
+		want := p.contract
+		if want == nil || want.SecType != c.SecType || want.Symbol != c.Symbol || want.Currency != c.Currency ||
+			(want.ConID != 0 && want.ConID != c.ConID) || (p.Smart && p.Exchange != c.PrimaryExchange) {
+			return
 		}
+		p.hours, p.hoursZone = details.TradingHours, details.TimeZoneID
+		f.sendHours(p)
+		return
+	}
+	if id%10 != lookup {
 		return
 	}
 	expiry := c.LastTradeDateOrContractMonth
@@ -332,13 +342,34 @@ func (f *feed) ContractDetails(id int64, details *ib.ContractDetails) {
 	if p.contract == nil || expiry < p.contract.LastTradeDateOrContractMonth {
 		c.Exchange = "CME"
 		p.contract = &c
+		p.hours, p.hoursZone = details.TradingHours, details.TimeZoneID
 	}
 }
+
+func (f *feed) sendHours(p *chart) {
+	if p.hours != "" && p.hoursZone != "" {
+		f.send(event{ID: p.ID, Kind: "marketHours", Detail: p.hours, Zone: p.hoursZone})
+	}
+}
+
+// A schedule covers only a few days. Refresh one contract at a time on long-running feeds.
+func (f *feed) refreshHours(now time.Time) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, p := range f.charts {
+		if !p.nextCalendar.IsZero() && !now.Before(p.nextCalendar) {
+			p.nextCalendar = now.Add(24 * time.Hour)
+			f.client.ReqContractDetails(p.ID*10+calendar, p.contract)
+			return
+		}
+	}
+}
+
 func (f *feed) ContractDetailsEnd(id int64) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	p := f.charts[id/10]
-	if p == nil || id%10 != lookup || p.Exchange == "IDEALPRO" {
+	if p == nil || id%10 != lookup || p.active {
 		return
 	}
 	if p.contract == nil {
@@ -375,6 +406,10 @@ func (f *feed) start(p *chart) {
 	if p.Preload {
 		f.requestBars(p, snapshot)
 		return
+	}
+	if !p.QuotesOnly || p.contract.SecType != "STK" {
+		p.nextCalendar = time.Now().Add(24 * time.Hour)
+		f.sendHours(p)
 	}
 	if !p.QuotesOnly {
 		f.requestBars(p, history)
@@ -552,7 +587,7 @@ func (f *feed) Error(id, _ int64, code int64, message, _ string) {
 		f.accountError(id, code)
 		return
 	}
-	if id < 0 || code == 2176 || code == 2109 {
+	if id < 0 || id%10 == calendar || code == 2176 || code == 2109 {
 		return
 	}
 	preload := false
@@ -597,12 +632,6 @@ func (f *feed) Error(id, _ int64, code int64, message, _ string) {
 	} else if id%10 == symbols {
 		kind = "symbolError"
 	} else if id%10 == lookup {
-		f.mu.Lock()
-		p := f.charts[id/10]
-		f.mu.Unlock()
-		if p != nil && p.Exchange == "IDEALPRO" {
-			return // Optional calendar failure cannot invalidate live FX data.
-		}
 		kind = "contractError"
 	}
 	f.send(event{ID: id / 10, Kind: kind, Detail: fmt.Sprintf("IBKR %d", code)})
@@ -706,8 +735,9 @@ func serve(port int, in io.Reader, out io.Writer, makePaper factory) {
 			if paper != nil {
 				paper.pulse()
 			}
-		case <-ticker.C:
+		case now := <-ticker.C:
 			f.client.ReqCurrentTime()
+			f.refreshHours(now)
 			f.refreshActivity()
 		}
 	}

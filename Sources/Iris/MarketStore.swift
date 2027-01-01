@@ -204,7 +204,7 @@ final class MarketStore {
     private var lastPrice: Double?
     private(set) var bid: Double?
     private(set) var ask: Double?
-    private var forexHours = ForexHours()
+    private var marketHours = MarketHours()
     private var retainedQuote: (price: Double, time: Date)?
     private var tradeTime: Date?
     private var tradeTimeAdvanced = false
@@ -277,6 +277,7 @@ final class MarketStore {
         strategy = chart?.simulateHull != true && !named && saved == StrategyConfiguration() ? .adaptive : saved
         simulateHull = chart?.simulateHull ?? false
         presets.onHoursChange = { [weak self] in self?.updateHours() }
+        presets.onStudiesChange = { [weak self] in self?.warmChartStudies() }
         if chart == nil { reload() }
     }
 
@@ -346,7 +347,7 @@ final class MarketStore {
             guard end > after, clock - end <= Int(Self.freshness), (bar.coveredUntil ?? end) >= end else { return nil }
             if i == bars.count - 1 {
                 // At a scheduled break there might be no subsequent opening tick.
-                guard clock >= end + 2, let lastBarUpdate, lastBarUpdate.timeIntervalSince1970 >= Double(end - 8) else { return nil }
+                guard clock >= end + (signal.kind == .custom ? 8 : 2), let lastBarUpdate, lastBarUpdate.timeIntervalSince1970 >= Double(end - 8) else { return nil }
             }
             let raw = signal.kind.strategy && signal.strategy.indicators.wave != nil ?
                 Array(sourceBars.prefix { $0.time < end }) : []
@@ -390,11 +391,11 @@ final class MarketStore {
         let end = builder.closeTime(for: time, hours: hours ?? chartHours, demo: source == .demo)
         guard instrument.isForex else { return end }
         if interval.isIntraday {
-            return min(end, forexHours.sessions.first { $0.contains(time) }?.upperBound ?? end)
+            return min(end, marketHours.sessions.first { $0.contains(time) }?.upperBound ?? end)
         }
         // Every calendar candle ends with the last trading session in the period.
-        guard let last = forexHours.sessions.last, last.upperBound >= end else { return end }
-        return forexHours.sessions.last { $0.upperBound > time && $0.upperBound <= end }?.upperBound ?? end
+        guard let last = marketHours.sessions.last, last.upperBound >= end else { return end }
+        return marketHours.sessions.last { $0.upperBound > time && $0.upperBound <= end }?.upperBound ?? end
     }
 
     func candleSecondsLeft(at now: Date) -> Int? {
@@ -405,7 +406,7 @@ final class MarketStore {
         let stamp = Int(now.timeIntervalSince1970)
         // Daily futures bars carry the following trading date during the evening.
         guard stamp < close, stamp >= (interval.isIntraday ? time : time - instrument.tradingDayShift) else { return nil }
-        if instrument.isForex && !forexHours.isOpen(now, for: instrument) { return nil }
+        if marketHours.isClosed(now, for: instrument) { return nil }
         return close - stamp
     }
 
@@ -536,7 +537,7 @@ final class MarketStore {
         lastPrice = nil
         bid = nil
         ask = nil
-        forexHours = ForexHours()
+        marketHours = MarketHours()
         tradeTime = nil
         tradeTimeAdvanced = false
         quoteReceived = nil
@@ -559,6 +560,7 @@ final class MarketStore {
             let bars = demo.history(at: requested, close: demoPrice ?? instrument.demoPrice, minimumCount: count)
             series = builder.history(bars)
             historySource = Demo.olderSource(instrument, interval: interval, source: builder.source)
+            warmChartStudies()
             previousClose = demo.reference
             lastBarUpdate = requested
             demoTimer = Task { [weak self] in
@@ -748,8 +750,11 @@ final class MarketStore {
             }
         }
         switch event.kind {
-        case "fxHours" where instrument.isForex:
-            forexHours = ForexHours(event.detail ?? "")
+        case "marketHours":
+            if let detail = event.detail, let zone = event.zone.flatMap(TimeZone.init(identifier:)),
+               let hours = MarketHours(detail, zone: zone) {
+                marketHours = hours
+            }
         case "fxBid", "fxAsk":
             guard instrument.isForex else { return }
             if event.detail == "delayed" && feedType != 3 && feedType != 4 {
@@ -816,6 +821,7 @@ final class MarketStore {
             } else if wavePending || (!practiceFeed && !preload && !signalOnly && (chartBars.displayed.isEmpty || interval == .week || interval == .month)) {
                 loadOlder()
             }
+            warmChartStudies()
         case "bar":
             guard historyReceived, var raw = event.bars?.last else { return }
             if let lead {
@@ -916,7 +922,36 @@ final class MarketStore {
         return bars
     }
 
+    @ObservationIgnored private var studyPages = 0
+    @ObservationIgnored private var studyTarget = 0
+
+    private func warmChartStudies() {
+        guard !signalOnly, !practiceFeed, !preload else { return }
+        let minutes = presets.current.studies.compactMap { study -> Int? in
+            guard study.enabled, study.visibility == nil || study.visibility == interval else { return nil }
+            return study.program?.warmupMinutes
+        }.max() ?? 0
+        warmStudy(minutes: minutes)
+    }
+
+    // Only the host can page the active feed. Limit a package hint to a small, cached prefix
+    // and never turn it into requests against credit-metered providers.
+    @discardableResult
+    func warmStudy(minutes: Int) -> Bool {
+        guard minutes > 0, interval.isIntraday, source == .demo || source == .connected,
+              provider != .marketData, canLoadOlder, paging == .ready, !wavePending,
+              studyPages < (source == .demo ? 10 : 3) else { return false }
+        let target = min(6000, (minutes + interval.minutes - 1) / interval.minutes + 1)
+        guard series.candles.count < target else { return false }
+        studyTarget = target
+        studyPages += 1
+        loadOlder(minimumBars: target)
+        return true
+    }
+
     func cancelHistory() {
+        studyPages = 0
+        studyTarget = 0
         pageTask?.cancel()
         pageTask = nil
         requestedBars = 0
@@ -965,6 +1000,10 @@ final class MarketStore {
                 let needsQuarter = self.continuousMES && self.builder.source.minutes >= 30 && available < self.requestedBars
                 if needsQuarter || oldest.time > (through ?? oldest.time) {
                     self.loadOlder(through: through, minimumBars: self.requestedBars)
+                } else if self.studyTarget > self.series.candles.count {
+                    self.warmStudy(minutes: (self.studyTarget - 1) * self.interval.minutes)
+                } else {
+                    self.warmChartStudies()
                 }
             } catch {
                 guard !Task.isCancelled, let self, self.requestID == selection else { return }
@@ -985,10 +1024,12 @@ final class MarketStore {
 
     func quotes(at now: Date) -> String {
         if let quoteError { return "Unavailable · \(quoteError)" }
-        if instrument.isForex && !connectionStale(at: now) && !forexHours.isOpen(now, for: instrument) { return "Closed" }
         if feedType == 4 { return "Delayed frozen" }
         if feedType == 3 { return "Delayed" }
         if feedType == 2 { return "Frozen" }
+        if source == .connected && !connectionStale(at: now) && marketHours.isClosed(now, for: instrument) {
+            return "Market closed"
+        }
         guard let quoteReceived, lastPrice != nil else {
             return now.timeIntervalSince(requested) > 20 ? "Unavailable" : "Waiting"
         }
@@ -1038,6 +1079,11 @@ final class MarketStore {
         }
         guard source == .connected else { return nil }
         if connectionStale(at: now) { return "No response from the broker for over 90 seconds." }
+        if quotes(at: now) == "Market closed" {
+            guard let next = marketHours.nextOpen(after: now) else { return "Market closed. Showing the last available price." }
+            let format = Date.FormatStyle(date: .abbreviated, time: .shortened, timeZone: timeZone).timeZone(.specificName(.short))
+            return "Market closed. Next session opens \(next.formatted(format))."
+        }
         if instrument.isForex {
             return "IDEALPRO midpoint · \(instrument.sessionHours)."
         }
@@ -1113,8 +1159,9 @@ final class MarketStore {
         case .connected:
             if connectionStale(at: now) { return (lastPrice, "No response") }
             if quoteError != nil { return (nil, "Unavailable") }
-            guard let lastPrice else { return (nil, nil) }
             let status = quotes(at: now)
+            if status == "Market closed" { return (price, status) }
+            guard let lastPrice else { return (nil, nil) }
             return (lastPrice, status == "Live" ? nil : status)
         }
     }
@@ -1141,7 +1188,8 @@ final class MarketStore {
         case .connected:
             if connectionStale(at: now) { return "No response" }
             let quote = quotes(at: now)
-            if instrument.isForex && quote == "Closed" { return quote }
+            if quote == "Market closed", !historyStatus.contains("Unavailable"), !recentHistoryDelayed,
+               historyReceived || quotesOnly { return quote }
             if !historyReceived {
                 let loading = now.timeIntervalSince(requested) > 20 ? "Still loading bars…" : "Loading bars…"
                 let bars = history(at: now) == "Waiting" ? loading : "History unavailable"

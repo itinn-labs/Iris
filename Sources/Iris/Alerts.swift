@@ -333,9 +333,10 @@ final class AlertBook {
               current.source == rule.source, current.matchedAt == rule.matchedAt else { return }
         state.rules[index].matchedAt = input.closed
         state.rules[index].enabled = current.repeating
+        let reviewCount = rule.signal?.kind == .custom ? 1200 : 80
         record([AlertHit(rule: current, price: bar.close, change: nil, time: input.closed,
                          event: event, candleStart: bar.time,
-                         demoBars: current.source == .demo ? Array(input.bars.suffix(80)) : nil)], at: now)
+                         demoBars: current.source == .demo ? Array(input.bars.suffix(reviewCount)) : nil)], at: now)
     }
 
     func recordScan(_ events: [AlertHit], at date: Date) {

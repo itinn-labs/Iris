@@ -7,129 +7,27 @@ struct IndicatorPanel: View {
     var chartHours = TradingHours.extended
     var compact = false
     var overview = false
-    @Environment(\.colorScheme) private var scheme
-    @Environment(\.dismiss) private var dismiss
-    private enum Editor { case volume, rsi, ribbon, hull, wave }
-    @State private var editor: Editor?
+    var model: StudioModel?
+    var body: some View {
+        StudyLibraryView(presets: presets, shelf: presets.library.shelf, model: model, compact: compact,
+                         instrument: instrument, interval: interval, chartHours: chartHours, overview: overview)
+    }
+}
+
+struct IndicatorPresets: View {
+    @Bindable var presets: ChartPresets
     @State private var name = ""
     @State private var removing: String?
 
     private var trimmed: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
-    private var weekly: Bool { interval.weeklyLevels }
-    private var period: String { interval == .month ? "Yearly" : interval == .week ? "Monthly" : "Weekly" }
-    private var volumeHeight: Int { presets.current.volumeSettings.heightPercent(compact: compact) }
-    private var volumeOpacity: Int { presets.current.volumeSettings.opacityPercent(dark: scheme == .dark) }
-    private var boundary: String { instrument.isForex ? "\(instrument.sessionEndHour):00 New York" : instrument.isFuture ? "17:00 Chicago" : "Midnight \(instrument.market?.city ?? "New York")" }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 13) {
-            HStack {
-                if editor != nil {
-                    Button { editor = nil } label: { Label("Indicators", systemImage: "chevron.left") }
-                        .buttonStyle(.borderless)
-                } else {
-                    Text(overview ? "Indicators · All charts" : "Indicators").font(.headline)
-                }
-                Spacer()
-                Button("Done") { dismiss() }.controlSize(.small)
-            }
-            Divider()
-            switch editor {
-            case .volume: volumeEditor
-            case .rsi: RSIEditor(settings: $presets.current.settings)
-            case .ribbon: RibbonEditor(indicators: $presets.current)
-            case .hull: HullEditor(settings: $presets.current.hullSettings)
-            case .wave: WaveTrendEditor(settings: $presets.current.wave, interval: interval)
-            case nil: options
-            }
-        }
-        .lineLimit(nil)
-        .padding(16)
-        .fittingPanel(width: editor == nil || editor == .ribbon || editor == .wave ? 394 : 350)
-    }
-
-    private var options: some View {
         Group {
-            if !overview { sessionsAndLevels }
-            if instrument.isForex {
-                Text("Forex midpoint candles have no traded volume or VWAP.")
-                    .font(.caption).foregroundStyle(.secondary)
-            } else {
-                editorRow("Volume", value: $presets.current.volume, target: .volume,
-                          note: "Height \(volumeHeight)% · Opacity \(volumeOpacity)%")
-            }
-            let active = presets.current.averages.filter(\.enabled)
-            let summary = active.prefix(4).map(\.title).joined(separator: " · ")
-            editorRow("MA Ribbon", value: $presets.current.ribbon, hours: $presets.current.hours.ribbon, target: .ribbon,
-                      note: active.isEmpty ? "Add an EMA or SMA" : summary + (active.count > 4 ? "  +\(active.count - 4)" : ""))
-            let hull = presets.current.hullSettings
-            editorRow("Hull", value: $presets.current.hull, hours: $presets.current.hours.hull, target: .hull,
-                      note: "HMA \(hull.length) · \(hull.source.rawValue) · Colored by slope")
-            if !instrument.isForex {
-                HStack {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("VWAP").fontWeight(.medium)
-                        let regular = presets.current.hours.vwap.hours(on: chartHours) == .regular
-                        let start = instrument.market.map { "\($0.hours.prefix(5)) \($0.city)" } ?? "09:30 New York"
-                        Text(weekly ? "\(period) · HLC3" : overview ? "Per session · HLC3" : "\(regular ? start : boundary) · HLC3")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    LineColor(color: $presets.current.vwapColor, name: "VWAP")
-                    hoursMenu("VWAP", $presets.current.hours.vwap)
-                    Toggle("VWAP", isOn: $presets.current.vwap).labelsHidden().toggleStyle(.switch).controlSize(.small)
-                }
-            }
-            if overview {
-                Button("Clear indicators") { presets.current.clear() }
-                    .buttonStyle(.borderless).disabled(presets.current.count == 0)
-            } else { oscillatorsAndPresets }
-        }
-    }
-
-    private var sessionsAndLevels: some View {
-        Group {
-            switchRow(instrument.isForex ? "Forex trading day" : instrument.market == nil ? "Day & US sessions" : "Day & market sessions", value: $presets.current.sessions,
-                      note: weekly ? "\(period) dividers on \(interval.rawValue) candles" : "Purple divider · \(boundary)")
-            if presets.current.sessions && !weekly {
-                if instrument.isForex {
-                    Label(instrument.sessionHours, systemImage: "clock")
-                        .font(.caption).foregroundStyle(.secondary)
-                } else if let market = instrument.market {
-                    Label("\(market.name) · \(instrument.sessionHours)", systemImage: "clock")
-                        .font(.callout).foregroundStyle(.secondary)
-                } else {
-                    HStack(spacing: 0) {
-                        session(.pre, "04:00", .orange)
-                        session(.regular, "09:30", .green)
-                        session(.post, "16:00", .blue)
-                        session(.overnight, "20:00", .gray)
-                    }
-                    .help("Standard US session start times in New York. Holiday schedules may differ.")
-                    .accessibilityElement(children: .combine)
-                    .accessibilityHint("Session starts in New York time")
-                }
-            }
-            switchRow("High & low", value: $presets.current.highLow, hours: $presets.current.hours.highLow,
-                      note: interval == .month ? "Yearly levels · January start" :
-                          interval == .week ? "Monthly levels · By week start" : weekly ? "Weekly levels · Monday start" : "Daily levels · \(boundary)")
-        }
-    }
-
-    private var oscillatorsAndPresets: some View {
-        Group {
-            let rsi = presets.current.settings
-            editorRow("RSI", value: $presets.current.rsi, hours: $presets.current.hours.rsi, target: .rsi,
-                      note: "\(rsi.length) · \(rsi.source.rawValue)" + (rsi.showEMA ? " · EMA \(rsi.emaLength)" : ""))
-            let wave = presets.current.wave
-            editorRow("WaveTrend", value: $presets.current.waveTrend, hours: $presets.current.wave.session,
-                      target: .wave, note: "\(wave.channel) · \(wave.average) · \(wave.signal)   /   ±\(wave.threshold) · HLC3")
-            Divider()
             HStack {
                 Text("Presets").font(.headline)
                 Spacer()
                 Button("Clear indicators") { presets.current.clear() }
-                .buttonStyle(.borderless).font(.callout).disabled(presets.current.count == 0)
+                .buttonStyle(.borderless).font(.callout).disabled(presets.current.studies.isEmpty && !NativeIndicator.allCases.contains(where: presets.current.contains))
             }
             if !presets.saved.isEmpty {
                 ScrollView {
@@ -185,6 +83,76 @@ struct IndicatorPanel: View {
         name = trimmed
         removing = nil
     }
+}
+
+struct NativeIndicatorSettings: View {
+    let item: NativeIndicator
+    @Bindable var presets: ChartPresets
+    let instrument: Instrument
+    let interval: Interval
+    let chartHours: TradingHours
+    let compact: Bool
+    @Environment(\.colorScheme) private var scheme
+
+    private var weekly: Bool { interval.weeklyLevels }
+    private var period: String { interval == .month ? "Yearly" : interval == .week ? "Monthly" : "Weekly" }
+    private var volumeHeight: Int { presets.current.volumeSettings.heightPercent(compact: compact) }
+    private var volumeOpacity: Int { presets.current.volumeSettings.opacityPercent(dark: scheme == .dark) }
+    private var boundary: String { instrument.isForex ? "\(instrument.sessionEndHour):00 New York" : instrument.isFuture ? "17:00 Chicago" : "Midnight \(instrument.market?.city ?? "New York")" }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            switch item {
+            case .sessions:
+                Text(weekly ? "\(period) dividers on \(interval.rawValue) candles" : "Day boundary · \(boundary)")
+                if !weekly {
+                    if instrument.isForex || instrument.market != nil {
+                        Label(instrument.sessionHours, systemImage: "clock")
+                    } else {
+                        HStack(spacing: 0) {
+                            session(.pre, "04:00", .orange)
+                            session(.regular, "09:30", .green)
+                            session(.post, "16:00", .blue)
+                            session(.overnight, "20:00", .gray)
+                        }
+                        .help("Standard US session start times in New York. Holiday schedules may differ.")
+                    }
+                }
+            case .highLow:
+                Text(interval == .month ? "Yearly levels · January start" :
+                     interval == .week ? "Monthly levels · By week start" : weekly ? "Weekly levels · Monday start" : "Daily levels · \(boundary)")
+                hours($presets.current.hours.highLow)
+            case .volume:
+                volumeEditor
+            case .ribbon:
+                hours($presets.current.hours.ribbon)
+                RibbonEditor(indicators: $presets.current)
+            case .hull:
+                hours($presets.current.hours.hull)
+                HullEditor(settings: $presets.current.hullSettings)
+            case .vwap:
+                hours($presets.current.hours.vwap)
+                HStack {
+                    Text(weekly ? "\(period) · HLC3" : "Session VWAP · HLC3")
+                    Spacer()
+                    LineColor(color: $presets.current.vwapColor, name: "VWAP")
+                }
+            case .rsi:
+                hours($presets.current.hours.rsi)
+                RSIEditor(settings: $presets.current.settings)
+            case .wave:
+                hours($presets.current.wave.session)
+                WaveTrendEditor(settings: $presets.current.wave, interval: interval)
+            }
+        }
+        .controlSize(.small).padding(10).background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    @ViewBuilder private func hours(_ selection: Binding<SessionChoice>) -> some View {
+        if interval.isIntraday && !instrument.isForex {
+            Picker("Session", selection: selection) { SessionOptions(chartHours: chartHours) }
+        }
+    }
 
     private func session(_ kind: TradingPeriods.Session, _ time: String, _ color: Color) -> some View {
         VStack(spacing: 3) {
@@ -194,39 +162,6 @@ struct IndicatorPanel: View {
             }
             Text("\(time) ET").monospacedDigit().foregroundStyle(.secondary)
         }.font(.caption).frame(maxWidth: .infinity)
-    }
-
-    @ViewBuilder private func hoursMenu(_ title: String, _ choice: Binding<SessionChoice>) -> some View {
-        if interval.isIntraday && !instrument.isForex {
-            let name = choice.wrappedValue == .chart ? "Chart" : choice.wrappedValue.hours(on: chartHours).short
-            Menu {
-                Picker("Session", selection: choice) {
-                    SessionOptions(chartHours: chartHours)
-                }.pickerStyle(.inline)
-            } label: {
-                HStack(spacing: 4) {
-                    Text(name)
-                    Image(systemName: "chevron.down").font(.caption2.bold())
-                }
-                .font(.callout.weight(.medium))
-                .foregroundStyle(choice.wrappedValue == .chart ? Color.secondary : Color.accentColor)
-            }
-            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-            .accessibilityLabel("\(title) session").accessibilityValue(choice.wrappedValue.rawValue)
-            .help("\(title) session · \(choice.wrappedValue.rawValue) · \(choice.wrappedValue.hours(on: chartHours).short)")
-        }
-    }
-
-    private func switchRow(_ title: String, value: Binding<Bool>, hours: Binding<SessionChoice>? = nil, note: String) -> some View {
-        HStack {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(title).fontWeight(.medium)
-                Text(note).font(.caption).foregroundStyle(.secondary)
-            }
-            Spacer()
-            if let hours { hoursMenu(title, hours) }
-            Toggle(title, isOn: value).labelsHidden().toggleStyle(.switch).controlSize(.small)
-        }
     }
 
     private var volumeEditor: some View {
@@ -254,25 +189,6 @@ struct IndicatorPanel: View {
             .accessibilityLabel("Volume \(title.lowercased())")
             .accessibilityValue("\(percent)%")
             Text("\(percent)%").monospacedDigit().frame(width: 44, alignment: .trailing)
-        }
-    }
-
-    private func editorRow(_ title: String, value: Binding<Bool>, hours: Binding<SessionChoice>? = nil, target: Editor, note: String) -> some View {
-        HStack {
-            Button { editor = target } label: {
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 4) {
-                        Text(title).fontWeight(.medium)
-                        Image(systemName: "chevron.right").font(.caption2.bold()).foregroundStyle(.secondary)
-                    }
-                    Text(note).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("\(title) settings")
-            .help("Edit \(title) · \(note)")
-            if let hours { hoursMenu(title, hours) }
-            Toggle(title, isOn: value).labelsHidden().toggleStyle(.switch).controlSize(.small)
         }
     }
 }
@@ -332,20 +248,11 @@ private struct RSIEditor: View {
             if settings.showEMA { number("EMA length", $settings.emaLength, 1...200) }
             Divider()
             Toggle("Dashed bands", isOn: $settings.showBands)
-            number("Upper level", $settings.upper, 51...99)
-            number("Lower level", $settings.lower, 1...49)
+            number("Overbought level", $settings.upper, 51...99)
+            number("Oversold level", $settings.lower, 1...49)
             Toggle("Background between levels", isOn: $settings.background)
             Toggle("Overbought gradient", isOn: $settings.overbought)
             Toggle("Oversold gradient", isOn: $settings.oversold)
-        }
-    }
-
-    private func number(_ label: String, _ value: Binding<Int>, _ range: ClosedRange<Int>) -> some View {
-        HStack {
-            Text(label)
-            Spacer()
-            Text("\(value.wrappedValue)").monospacedDigit()
-            Stepper(label, value: value, in: range).labelsHidden()
         }
     }
 }
@@ -420,16 +327,16 @@ struct WaveTrendEditor: View {
         }
         .help(supported ? detail : "Unavailable on \(interval.rawValue). Iris restores your choice on compatible intervals.")
     }
+}
 
-    private func number(_ label: String, _ value: Binding<Int>, _ range: ClosedRange<Int>) -> some View {
-        HStack {
-            Text(label)
-            Spacer()
-            TextField(label, value: Binding(get: { value.wrappedValue },
-                                            set: { if range.contains($0) { value.wrappedValue = $0 } }),
-                      format: .number.grouping(.never))
-                .textFieldStyle(.roundedBorder).monospacedDigit().frame(width: 60)
-            Stepper(label, value: value, in: range).labelsHidden()
-        }
+private func number(_ label: String, _ value: Binding<Int>, _ range: ClosedRange<Int>) -> some View {
+    HStack {
+        Text(label)
+        Spacer()
+        TextField(label, value: Binding(get: { value.wrappedValue },
+                                        set: { if range.contains($0) { value.wrappedValue = $0 } }),
+                  format: .number.grouping(.never))
+            .textFieldStyle(.roundedBorder).monospacedDigit().frame(width: 60)
+        Stepper(label, value: value, in: range).labelsHidden()
     }
 }

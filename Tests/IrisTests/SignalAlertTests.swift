@@ -133,7 +133,7 @@ private func signal(_ kind: SignalAlert.Kind) -> SignalAlert {
     #expect(try JSONDecoder().decode(AlertRule.self, from: JSONEncoder().encode(price)) == price)
 }
 
-@Test @MainActor func signalAlertBrokerBarLifecycle() async throws {
+@Test(arguments: [false, true]) @MainActor func signalAlertBrokerBarLifecycle(custom: Bool) async throws {
     let suite = UUID().uuidString
     let defaults = try #require(UserDefaults(suiteName: suite))
     defer { defaults.removePersistentDomain(forName: suite) }
@@ -144,6 +144,11 @@ private func signal(_ kind: SignalAlert.Kind) -> SignalAlert {
     defer { model.stop() }
     let qqq = try #require(Instrument.find("QQQ"))
     var spec = signal(.vwap)
+    if custom {
+        let study = StudyInstance(source: "iris 1 jump 1 Jump\nevent bounce = crossUp(close, 12)")
+        spec.kind = .custom
+        spec.reference = study.references.first
+    }
     let rule = AlertRule(symbol: qqq.id, source: .broker, metric: .indicator, threshold: 0, repeating: true, signal: spec)
     model.alerts.save(rule)
     #expect(model.signalStores.isEmpty)
@@ -183,7 +188,13 @@ private func signal(_ kind: SignalAlert.Kind) -> SignalAlert {
     await model.checkSignals(at: after)
     await model.checkSignals(at: after.addingTimeInterval(2))
     let hit = try #require(model.alerts.history.first)
-    #expect(hit.event == "Crossed above" && hit.price == 14 && Int(hit.time.timeIntervalSince1970) == end)
+    if custom {
+        #expect(hit.event?.contains("bounce") == true && hit.candleStart == input.bars[3].time)
+        #expect(hit.rule.signal?.reference == rule.signal?.reference)
+    } else {
+        #expect(hit.event == "Crossed above")
+    }
+    #expect(hit.price == 14 && Int(hit.time.timeIntervalSince1970) == end)
     #expect(model.alerts.history.count == 1)
     model.willSleep()
     model.didWake()

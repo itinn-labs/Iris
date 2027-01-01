@@ -33,6 +33,7 @@ extension View {
     // A tall popover must still fit below the menu bar and Studio toolbar on a laptop.
     func fittingPanel(width: CGFloat) -> some View {
         ScrollView { self }
+            .onHover { if $0 { CandlePlot.releasePointer() } }
             .scrollBounceBehavior(.basedOnSize)
             .frame(width: width)
             .frame(maxHeight: max(360, (NSScreen.main?.visibleFrame.height ?? 900) - 108))
@@ -495,7 +496,7 @@ struct ConnectionPanel: View {
                                 LabeledContent("Bid / ask", value: "\(store.instrument.formatPrice(bid)) / \(store.instrument.formatPrice(ask))")
                             } else if let book = times.book { LabeledContent("Bid/ask change", value: book) }
                             if let bar = times.bar { LabeledContent("Candle update", value: bar) }
-                            if let note = store.freshnessNote(at: context.date) {
+                            if let note = store.freshnessNote(at: context.date, timeZone: model.settings.timeZone(for: store.instrument)) {
                                 Text(note)
                                     .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                             }

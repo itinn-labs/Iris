@@ -303,12 +303,26 @@ struct ScanEditor: View {
                     }.buttonStyle(.plain)
                 }
             }
+            ForEach(draft.layout.extra ?? []) { ref in
+                HStack {
+                    Text(ref.detail).lineLimit(1).help(ref.detail)
+                    Spacer()
+                    Button {
+                        if draft.layout.sort == ref.id { draft.layout.sort = nil }
+                        draft.layout.extra?.removeAll { $0.id == ref.id }
+                    } label: { Image(systemName: "minus.circle").iconTarget(24,22) }
+                        .buttonStyle(.plain).help("Remove column")
+                }
+            }
             HStack {
                 Menu("Add column") {
-                    ForEach(ScanField.allCases.filter { !draft.layout.fields.contains($0) }, id: \.self) { field in
+                    ForEach(ScanField.allCases.filter { $0 != .custom && !draft.layout.fields.contains($0) }, id: \.self) { field in
                         Button(field.rawValue) { draft.layout.fields.append(field) }
                     }
-                }.disabled(draft.layout.fields.count == ScanField.allCases.count)
+                }.disabled(draft.layout.fields.count == ScanField.allCases.count - 1)
+                StudyOutputMenu(model: model, label: "Indicator column") { ref in
+                    draft.layout.extra = (draft.layout.extra ?? []) + [ref]
+                }
                 Spacer()
                 Button("Reset widths") { draft.layout.widths = [:] }
             }
@@ -344,12 +358,16 @@ struct ScanEditor: View {
             }.pickerStyle(.segmented)
             ForEach($draft.layout.filters) { $rule in
                 HStack(spacing: 5) {
-                    Picker("Metric", selection: $rule.field) {
-                        ForEach(ScanField.allCases.filter { $0 != .signal }, id: \.self) { Text($0.rawValue).tag($0) }
-                    }.frame(width: 108)
-                    .onChange(of: rule.field) {
-                        rule.test = rule.field.directional ? .equal : .above
-                        rule.threshold = rule.field.directional ? 1 : 0
+                    if let ref = rule.reference {
+                        Text(ref.title).lineLimit(1).frame(width: 108).help(ref.detail)
+                    } else {
+                        Picker("Metric", selection: $rule.field) {
+                            ForEach(ScanField.allCases.filter { $0 != .signal && $0 != .custom }, id: \.self) { Text($0.rawValue).tag($0) }
+                        }.frame(width: 108)
+                        .onChange(of: rule.field) {
+                            rule.test = rule.field.directional ? .equal : .above
+                            rule.threshold = rule.field.directional ? 1 : 0
+                        }
                     }
                     if rule.field.study {
                         Picker("Interval", selection: $rule.frame) {
@@ -386,6 +404,10 @@ struct ScanEditor: View {
             HStack {
                 Button("Add condition", systemImage: "plus") {
                     draft.layout.filters.append(ScanFilter(frame: draft.layout.frame))
+                }
+                StudyOutputMenu(model: model, label: "Indicator condition") { ref in
+                    draft.layout.filters.append(ScanFilter(field: .custom, frame: draft.layout.frame, test: .above,
+                                                           threshold: 1, reference: ref))
                 }
                 Spacer()
                 Button("Clear filters") { draft.layout.filters = [] }.disabled(draft.layout.filters.isEmpty)

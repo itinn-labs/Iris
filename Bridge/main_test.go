@@ -361,11 +361,16 @@ func TestChartSocket(t *testing.T) {
 		c := proto.Clone(lookup.Contract).(*pb.Contract)
 		c.LastTradeDateOrContractMonth = proto.String(expiry)
 		c.LocalSymbol = proto.String("MES-" + expiry)
-		send(ib.CONTRACT_DATA, &pb.ContractData{ReqId: lookup.ReqId, Contract: c, ContractDetails: &pb.ContractDetails{}})
+		send(ib.CONTRACT_DATA, &pb.ContractData{ReqId: lookup.ReqId, Contract: c, ContractDetails: &pb.ContractDetails{
+			TradingHours: proto.String(expiry + ":CLOSED"), TimeZoneId: proto.String("US/Central"),
+		}})
 	}
 	send(ib.CONTRACT_DATA_END, &pb.ContractDataEnd{ReqId: lookup.ReqId})
 	if expect("contract").Detail != "MES-20990915" {
 		t.Fatal("wrong expiry")
+	}
+	if e := expect("marketHours"); e.ID != 1 || e.Zone != "US/Central" || e.Detail != "20990915:CLOSED" {
+		t.Fatal("wrong calendar", e)
 	}
 	hist := &pb.HistoricalDataRequest{}
 	request(ib.REQ_HISTORICAL_DATA, hist)
@@ -475,7 +480,15 @@ func TestChartSocket(t *testing.T) {
 	if got := expect("contract"); got.Detail != "QQQ" {
 		t.Fatal(got)
 	}
+	request(ib.REQ_CONTRACT_DATA, lookup)
 	request(ib.REQ_HISTORICAL_DATA, hist)
+	send(ib.CONTRACT_DATA, &pb.ContractData{ReqId: lookup.ReqId, Contract: lookup.Contract, ContractDetails: &pb.ContractDetails{
+		TimeZoneId: proto.String("US/Eastern"), TradingHours: proto.String("20270101:CLOSED"),
+	}})
+	send(ib.CONTRACT_DATA_END, &pb.ContractDataEnd{ReqId: lookup.ReqId})
+	if e := expect("marketHours"); e.ID != 2 || e.Zone != "US/Eastern" || e.Detail != "20270101:CLOSED" {
+		t.Fatal("stock hours", e)
+	}
 	if hist.GetContract().GetSymbol() != "QQQ" || hist.GetContract().GetExchange() != "SMART" {
 		t.Fatal(hist)
 	}
@@ -532,6 +545,7 @@ func TestChartSocket(t *testing.T) {
 	}
 	fmt.Fprintln(iris, `{"id":3,"symbol":"QQQ","interval":"30m","days":120}`)
 	expect("contract")
+	request(ib.REQ_CONTRACT_DATA, lookup)
 	request(ib.REQ_HISTORICAL_DATA, hist)
 	if hist.GetBarSizeSetting() != "30 mins" || hist.GetDuration() != "120 D" || !hist.GetKeepUpToDate() {
 		t.Fatal(hist)
@@ -540,6 +554,7 @@ func TestChartSocket(t *testing.T) {
 	request(ib.REQ_MKT_DATA, quote)
 	fmt.Fprintln(iris, `{"id":15,"symbol":"EXM","exchange":"IBIS","interval":"1D"}`)
 	expect("contract")
+	request(ib.REQ_CONTRACT_DATA, lookup)
 	request(ib.REQ_HISTORICAL_DATA, hist)
 	request(ib.REQ_MARKET_DATA_TYPE, nil)
 	request(ib.REQ_MKT_DATA, quote)
@@ -557,6 +572,7 @@ func TestChartSocket(t *testing.T) {
 	}
 	fmt.Fprintln(iris, `{"id":16,"symbol":"EXM","exchange":"IBIS","smart":true,"interval":"15m"}`)
 	expect("contract")
+	request(ib.REQ_CONTRACT_DATA, lookup)
 	request(ib.REQ_HISTORICAL_DATA, hist)
 	request(ib.REQ_MARKET_DATA_TYPE, nil)
 	request(ib.REQ_MKT_DATA, quote)
@@ -648,5 +664,16 @@ func TestChartSocket(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("helper stayed open after Iris exited")
+	}
+}
+
+func TestOptionalCalendarFailureAndCancellation(t *testing.T) {
+	var output bytes.Buffer
+	f := feed{out: &output, charts: make(map[int64]*chart)}
+	f.Error(70+calendar, 0, 200, "No calendar", "")
+	f.ContractDetails(70+calendar, &ib.ContractDetails{TradingHours: "20270101:CLOSED", TimeZoneID: "US/Eastern"})
+	f.ContractDetailsEnd(70 + calendar)
+	if output.Len() != 0 {
+		t.Fatal("optional hours affected data", output.String())
 	}
 }

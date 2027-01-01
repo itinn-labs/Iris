@@ -14,6 +14,7 @@ extension StudioModel {
         guard let item = Instrument.find(rule.symbol, names: settings.symbolNames),
               alertSource(for: item) == rule.source else { return "Waiting for \(rule.source.rawValue)" }
         if let signal = rule.signal {
+            if signal.kind == .custom, let issue = signal.issue(for: item) { return issue }
             guard !sleeping, let feed = signalStores[rule.id] else { return "Waiting for connection" }
             guard feed.signalReady(signal, source: rule.source, now: now) else {
                 guard feed.source == .connected else { return "Waiting for connection" }

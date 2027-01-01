@@ -3,6 +3,7 @@ import Foundation
 /// A value copy. Calculations never look up a mutable chart or preset by name.
 struct SignalAlert: Codable, Equatable {
     enum Kind: String, Codable, CaseIterable {
+        case custom = "Indicator output"
         case rsiHigh = "RSI · Overbought", rsiLow = "RSI · Oversold"
         case priceEMA = "Price crosses EMA", emaPair = "EMA crosses EMA"
         case vwap = "Price crosses VWAP", hull = "Hull reversal"
@@ -24,6 +25,7 @@ struct SignalAlert: Codable, Equatable {
     var strategy: StrategyConfiguration
     var preset: String
     var minimum = 0
+    var reference: StudyReference?
 
     var averages: [MovingAverage] { indicators.averages.filter { $0.kind == .ema } }
     var availableChecks: Int {
@@ -33,6 +35,7 @@ struct SignalAlert: Codable, Equatable {
     var title: String {
         let detail: String
         switch kind {
+        case .custom: detail = reference?.title ?? "Select an indicator"
         case .rsiHigh: detail = "RSI \(indicators.settings.length) · OB \(indicators.settings.upper)"
         case .rsiLow: detail = "RSI \(indicators.settings.length) · OS \(indicators.settings.lower)"
         case .priceEMA: detail = "Price × EMA \(averages.first?.length ?? 0)"
@@ -47,6 +50,13 @@ struct SignalAlert: Codable, Equatable {
     }
 
     func issue(for item: Instrument) -> String? {
+        if kind == .custom {
+            guard let reference, reference.signal else { return "Choose a flag, marker or event from the library." }
+            if reference.withdrawn { return "This version was withdrawn. Select a replacement." }
+            for minutes in reference.instance.program?.steps.compactMap(\.minutes) ?? [] {
+                if !interval.isIntraday || !minutes.isMultiple(of: interval.minutes) { return "Choose a compatible timeframe." }
+            }
+        }
         if item.isForex && kind == .vwap { return "Forex midpoint candles have no traded volume for VWAP." }
         if kind.strategy {
             if !HullSimulation.supports(item, interval) { return "Strategies require MES or a US listing and a timeframe under 390 minutes." }
@@ -67,6 +77,7 @@ struct SignalAlert: Codable, Equatable {
 
     var inputDescription: String {
         switch kind {
+        case .custom: return reference?.title ?? "Choose output"
         case .rsiHigh, .rsiLow:
             return "RSI \(indicators.settings.length) · \(indicators.settings.source.rawValue) · \(kind == .rsiHigh ? indicators.settings.upper : indicators.settings.lower)"
         case .priceEMA, .emaPair: return averages.prefix(kind == .emaPair ? 2 : 1).map { "\($0.title) \($0.source.rawValue)" }.joined(separator: " × ")
@@ -108,9 +119,15 @@ struct SignalAlert: Codable, Equatable {
             return nil
         }
         switch kind {
+        case .custom:
+            guard let reference else { return nil }
+            let result = StudyEngine.run(reference.instance, bars: bars, item: input.item, frame: interval, hours: hours)
+            guard let readings = result.values[reference.output], readings[i] == 1,
+                  reference.kind != .flag || readings[i-1] == 0 else { return nil }
+            return "\(reference.title) · v\(reference.instance.program?.version ?? 0) · \(hours.rawValue)"
         case .rsiHigh, .rsiLow:
             let settings = indicators.settings
-            let values = settings.calculate(bars)
+            let values = StudyEngine.rsi(settings, bars)
             guard let prior = values[i - 1]?.value, let value = values[i]?.value else { return nil }
             let high = kind == .rsiHigh
             let band = Double(high ? settings.upper : settings.lower)
@@ -119,11 +136,11 @@ struct SignalAlert: Codable, Equatable {
             return match(inside == high, "\(inside ? "Entered" : "Left") \(high ? "overbought" : "oversold") · RSI \(priceText(value))")
         case .priceEMA, .emaPair:
             let first = averages[0]
-            let a = first.calculate(bars)
+            let a = StudyEngine.average(first, bars)
             guard let a0 = a[i - 1], let a1 = a[i] else { return nil }
             if kind == .priceEMA { return crossing(bars[i - 1].close - a0, last.close - a1) }
             let second = averages[1]
-            let b = second.calculate(bars)
+            let b = StudyEngine.average(second, bars)
             guard let b0 = b[i - 1], let b1 = b[i] else { return nil }
             return crossing(a0 - b0, a1 - b1)
         case .vwap:

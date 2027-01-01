@@ -141,7 +141,7 @@ final class StudioModel {
         let workspaces: [Workspace.Configuration]
     }
     private let defaults: UserDefaults
-    private let library: PresetLibrary
+    let library: PresetLibrary
     let settings: AppSettings
     private(set) var reviewFeed: MarketStore?
     private(set) var signalFeeds = [SignalFeedKey: MarketStore]()
@@ -966,6 +966,9 @@ extension StudioModel {
                 signalCursors[rule.id] = nil
                 continue
             }
+            if spec.kind == .custom, let study = spec.reference?.instance {
+                feed.warmStudy(minutes: study.program?.warmupMinutes ?? 0)
+            }
             let request = feed.requestID
             guard let cursor = signalCursors[rule.id], cursor.request == request else {
                 signalCursors[rule.id] = SignalCursor(request: request, through: Int(now.timeIntervalSince1970))
@@ -1186,7 +1189,7 @@ extension StudioModel {
             return
         }
         if feed.instrument.isForex {
-            guard ["fxBid", "fxAsk", "type", "quoteError", "contractError", "fxHours"].contains(event.kind) else { return }
+            guard ["fxBid", "fxAsk", "type", "quoteError", "contractError", "marketHours"].contains(event.kind) else { return }
             if practice.updateForexBook(key.symbol, quote: feed.practiceQuote(at: now)) {
                 for account in practice.accounts where account.source == .live {
                     let symbols = Set(account.positions.keys).union((account.limits ?? [:]).keys)
@@ -1415,6 +1418,11 @@ extension StudioModel {
         for tab in tabs {
             guard let spec = tab.scan else { continue }
             let stores = scanStores(tab)
+            let minutes = spec.layout.references.compactMap { $0.instance.program?.warmupMinutes }.max() ?? 0
+            if minutes > 0 {
+                // Start at most one new symbol per scan cycle.
+                for store in stores { if store.warmStudy(minutes: minutes) { break } }
+            }
             let inputs = stores.map { $0.scanSample(at: now, hours: scanHours[$0.requestID] ?? []) }
             await tab.scanEngine.retain(Set(inputs.map(\.request)))
             let rows = await tab.scanEngine.rows(inputs, layout: spec.layout)

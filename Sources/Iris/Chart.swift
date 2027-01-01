@@ -1,6 +1,6 @@
 import SwiftUI
 
-enum OscillatorPane { case rsi, wave }
+enum OscillatorPane: Hashable, Codable { case rsi, wave, study(UUID) }
 
 struct PaneScale: Equatable {
     var center: Double
@@ -280,6 +280,12 @@ final class CandlePlot: NSView {
     private var formingWaveBar = false
     private var oscillator = [RSISettings.Point?]()
     private(set) var priceLines = [PriceLine]()
+    private var nativeLines = [PriceLine]()
+    private var studyTask: Task<Void, Never>?
+    private(set) var studyPlots = [StudyPlot]()
+    private var studyIDs = [OscillatorPane]()
+    private var studyClosed = false
+    private var studySource = [Candle]()
     private var simulation: HullSimulation?
     private var hasWave: Bool { !wavePoints.isEmpty }
     private(set) var selectedTrade: HullSimulation.Trade?
@@ -318,19 +324,47 @@ final class CandlePlot: NSView {
     }
     private var chartBottom: CGFloat { bounds.height - tradeStripHeight }
     private var bottom: CGFloat { chartBottom - (overview != nil ? 21 : compact ? 26 : 34) }
-    private var paneMinimum: CGFloat { min(compact ? 48 : 64, max(0, bottom - priceTop) * 0.24) }
+    private var paneMinimum: CGFloat {
+        min(compact ? 48 : 64, max(0, bottom - priceTop) * 0.24, paneBudget / CGFloat(max(1, panes.count)))
+    }
+    private var panes = [OscillatorPane]()
+    private func updatePanes() {
+        panes = indicators.orderedPanes(studyIDs + (indicators.rsi ? [.rsi] : []) + (hasWave ? [.wave] : []))
+    }
+    private func start(_ pane: OscillatorPane) -> CGFloat {
+        var edge = bottom
+        for p in panes.reversed() {
+            edge -= paneHeight(p)
+            if p == pane { break }
+        }
+        return edge
+    }
+    private func panePlot(_ pane: OscillatorPane) -> (top: CGFloat, height: CGFloat) {
+        if pane == .rsi { return (rsiTop,rsiHeight) }
+        if pane == .wave { return (waveTop,waveHeight) }
+        let inset: CGFloat = compact ? 14 : 18
+        return (start(pane)+inset,max(1,paneHeight(pane)-inset-3))
+    }
     private var paneBudget: CGFloat { max(0, bottom - priceTop - min(compact ? 64 : 90, (bottom - priceTop) * 0.45)) }
     private func paneHeight(_ pane: OscillatorPane) -> CGFloat {
+        if !studyIDs.isEmpty {
+            let list = panes
+            let fallback = min(compact ? 0.31 : 0.28, 0.44 / Double(list.count))
+            func desired(_ key: OscillatorPane) -> CGFloat { max(paneMinimum, bottom * (port.paneHeights[key] ?? fallback)) }
+            let total = list.reduce(CGFloat.zero) { $0 + desired($1) }
+            return desired(pane) * min(1,paneBudget / max(total,1))
+        }
         let both = indicators.rsi && hasWave
         let fallback: CGFloat = both ? (compact ? 0.225 : 0.205) : (compact ? 0.31 : 0.28)
         let desired = bottom * (port.paneHeights[pane] ?? fallback)
-        let reserved = !both ? 0 : pane == .wave ? paneMinimum : paneHeight(.wave)
+        let last = panes.last ?? .wave
+        let reserved = !both ? 0 : pane == last ? paneMinimum : paneHeight(last)
         return min(paneBudget - reserved, max(paneMinimum, desired))
     }
-    var waveStart: CGFloat { hasWave ? bottom - paneHeight(.wave) : bottom }
-    var priceBottom: CGFloat { indicators.rsi ? waveStart - paneHeight(.rsi) : waveStart }
+    var waveStart: CGFloat { hasWave ? start(.wave) : bottom }
+    var priceBottom: CGFloat { panes.first.map(start) ?? bottom }
     private var waveTop: CGFloat { waveStart + (compact ? 17 : 21) }
-    private var waveHeight: CGFloat { max(1, bottom - waveTop - 8) }
+    private var waveHeight: CGFloat { max(1, paneHeight(.wave) - (compact ? 17 : 21) - 8) }
     private var planHeight: CGFloat = 0
     private var indicatorHeight: CGFloat {
         if overview != nil { return 0 }
@@ -346,31 +380,29 @@ final class CandlePlot: NSView {
     func containsPlot(_ point: CGPoint) -> Bool {
         point.x < right && point.y >= priceTop && point.y < priceBottom
     }
-    private var rsiTop: CGFloat { priceBottom + (compact ? 13 : 18) }
-    private var rsiHeight: CGFloat { max(1, waveStart - rsiTop - 3) }
+    private var rsiTop: CGFloat { start(.rsi) + (compact ? 13 : 18) }
+    private var rsiHeight: CGFloat { max(1, paneHeight(.rsi) - (compact ? 13 : 18) - 3) }
     private var waveFit = PaneScale(center: 0, span: 160)
 
     private func pane(at point: CGPoint) -> OscillatorPane? {
         guard point.y < bottom else { return nil }
-        if hasWave && point.y >= waveStart { return .wave }
-        if indicators.rsi && point.y >= priceBottom { return .rsi }
-        return nil
+        return panes.last { point.y >= start($0) }
     }
 
     private func divider(at point: CGPoint) -> OscillatorPane? {
-        if hasWave && abs(point.y - waveStart) <= 4 { return .wave }
-        if indicators.rsi && abs(point.y - priceBottom) <= 4 { return .rsi }
-        return nil
+        panes.first { abs(point.y - start($0)) <= 4 }
     }
 
     private func fit(_ pane: OscillatorPane) -> PaneScale {
-        pane == .wave ? waveFit : PaneScale(center: 50, span: 100)
+        if case .study = pane, let plot = studyPlots.first(where: { $0.panel == pane }) { return plot.axis }
+        return pane == .wave ? waveFit : PaneScale(center: 50, span: 100)
     }
 
     private func scale(_ pane: OscillatorPane) -> PaneScale { port.paneScales[pane] ?? fit(pane) }
 
     private func paneFraction(_ y: CGFloat, in pane: OscillatorPane) -> CGFloat {
-        pane == .wave ? (y - waveTop) / waveHeight : (y - rsiTop) / rsiHeight
+        let area = panePlot(pane)
+        return (y - area.top) / area.height
     }
 
     private var offset: CGFloat {
@@ -509,6 +541,8 @@ final class CandlePlot: NSView {
         if changed || simulation == nil { tradeMarks.removeAll(keepingCapacity: true) }
         // Moving the volume sliders only affects drawing. Reuse the calculated indicator series.
         self.indicators.volumeSettings = indicators.volumeSettings
+        let previousStudies = self.indicators.studies
+        self.indicators.studies = indicators.studies
         let forming = waveClose.map { $0 > Int(Date.now.timeIntervalSince1970) } ?? false
         if changed || formingWaveBar != forming || self.wavePending != wavePending || self.indicators != indicators || simulation?.indicators != self.simulation?.indicators {
             formingWaveBar = forming
@@ -531,7 +565,7 @@ final class CandlePlot: NSView {
                     levelPrices[period.date] = (source[period.high].high, source[period.low].low)
                 }
             }
-            oscillator = indicators.rsi ? inputs.project(indicators.settings.calculate(inputs.bars(rsi)), from: rsi) : []
+            oscillator = indicators.rsi ? inputs.project(StudyEngine.rsi(indicators.settings, inputs.bars(rsi)), from: rsi) : []
             if indicators.waveTrend {
                 let input = indicators.wave.session.hours(on: hours)
                 let points = indicators.wave.calculate(inputs.bars(input), instrument: instrument, interval: interval,
@@ -543,8 +577,34 @@ final class CandlePlot: NSView {
                 wavePoints = []
             }
             // Draw the chart's own lines last so their colors win when the curves coincide.
-            priceLines = (simulation?.overlays ?? []) + indicators.priceLines(bars, periods: vwap == hours ? periods : alternate,
+            nativeLines = (simulation?.overlays ?? []) + indicators.priceLines(bars, periods: vwap == hours ? periods : alternate,
                                                                                sessions: inputs)
+            priceLines = nativeLines + studyPlots.flatMap(\.overlays)
+        }
+        let studies = indicators.studies
+        let now = Int(Date.now.timeIntervalSince1970)
+        let closed = !studies.isEmpty && bars.last.map {
+            BarBuilder(instrument,interval,simulate:false).closeTime(for:$0.time,hours:hours,demo:false) + 8 <= now
+        } == true
+        if changed || previousStudies != studies || studyClosed != closed ||
+            (!studies.isEmpty && studySource != (sessions?.extended ?? bars)) {
+            studyTask?.cancel()
+            studyClosed = closed
+            studySource = studies.isEmpty ? [] : sessions?.extended ?? bars
+            if studies.isEmpty || data.count != bars.count || self.interval != interval ||
+                self.instrument != instrument || data.first?.time != bars.first?.time || data.last?.time != bars.last?.time {
+                studyPlots = []
+                studyIDs = []
+                priceLines = nativeLines
+            }
+            if !studies.isEmpty {
+                let inputs = sessions ?? SessionBars(bars,instrument:instrument,interval:interval)
+                studyTask = Task.detached(priority:.userInitiated) { [weak self] in
+                    let plots = StudyPlot.calculate(studies,inputs,item:instrument,interval:interval,now:now)
+                    guard !Task.isCancelled else { return }
+                    await self?.applyStudies(plots)
+                }
+            }
         }
         if let trade = selectedTrade {
             // A history refresh may shift the bar indices. Keep the same entry, never a neighboring trade.
@@ -555,6 +615,7 @@ final class CandlePlot: NSView {
         }
         self.simulation = simulation
         self.indicators = indicators
+        updatePanes()
         // A daily bar's timestamp encodes its exchange date, not a local instant.
         let zone = !interval.isIntraday ? instrument.zone : (timeZone ?? instrument.zone)
         let continuous = bars.last?.mesExpiry != nil
@@ -618,6 +679,15 @@ final class CandlePlot: NSView {
         needsDisplay = true
     }
 
+    private func applyStudies(_ plots: [StudyPlot]) {
+        guard !Task.isCancelled else { return }
+        studyPlots = plots
+        studyIDs = plots.filter(\.pane).map(\.panel)
+        updatePanes()
+        priceLines = nativeLines + plots.flatMap(\.overlays)
+        needsDisplay = true
+    }
+
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let tracking { removeTrackingArea(tracking); self.tracking = nil }
@@ -625,6 +695,13 @@ final class CandlePlot: NSView {
                                                         .mouseMoved, .cursorUpdate], owner: self)
         addTrackingArea(area)
         tracking = area
+    }
+
+    // A native popover can open over a stationary cursor without a chart exit event.
+    static func releasePointer() {
+        guard let owner = cursorOwner, owner.drag == nil else { return }
+        owner.restoreCursor()
+        owner.hover(nil)
     }
 
     private func restoreCursor() {
@@ -712,6 +789,14 @@ final class CandlePlot: NSView {
         guard let window, event.window === window, let content = window.contentView,
               !data.isEmpty else { restoreCursor(); return nil }
         let point = convert(event.locationInWindow, from: nil)
+        // Window-local hit testing cannot see a popover or another floating panel.
+        if drag == nil, window.isVisible {
+            let screen = window.convertPoint(toScreen: event.locationInWindow)
+            guard NSWindow.windowNumber(at: screen, belowWindowWithWindowNumber: 0) == window.windowNumber else {
+                if Self.cursorOwner === self { Self.releasePointer() }
+                return nil
+            }
+        }
         if drag == nil && !drawing.busy {
             let location = convert(point, to: content.superview)
             guard visibleRect.contains(point), content.hitTest(location) === self else {
@@ -793,7 +878,7 @@ final class CandlePlot: NSView {
             if event.clickCount == 2 {
                 port.paneHeights.removeAll()
             } else {
-                let other = divider == .wave ? waveStart - priceBottom : bottom - waveStart
+                let other = panes.prefix { $0 != divider }.last.map(paneHeight) ?? bottom - priceBottom - paneHeight(divider)
                 drag = (.resize(divider, initialHeight: paneHeight(divider), otherHeight: other), point, port, false)
             }
             hover(nil)
@@ -886,16 +971,17 @@ final class CandlePlot: NSView {
         case .resize(let pane, let initial, let other):
             guard bottom > 0 else { return }
             // The lower divider redistributes space between the two indicators.
-            let shared = pane == .wave && indicators.rsi
+            let previous = panes.prefix { $0 != pane }.last
+            let shared = previous != nil
             let limit = shared ? initial + other - paneMinimum : paneBudget - other
             let height = min(limit, max(paneMinimum, initial - dy))
             port.paneHeights[pane] = height / bottom
-            if shared { port.paneHeights[.rsi] = (initial + other - height) / bottom }
+            if let previous { port.paneHeights[previous] = (initial + other - height) / bottom }
             hover(nil)
         case .pan(let movesPrice, let pane):
             if let pane, dy != 0 {
                 var current = scale(pane)
-                current.center += dy * current.span / (pane == .wave ? waveHeight : rsiHeight)
+                current.center += dy * current.span / panePlot(pane).height
                 port.paneScales[pane] = current
             } else if movesPrice {
                 // Capture the scale before moving in time, so new highs/lows cannot move the grab point.
@@ -1161,6 +1247,11 @@ final class CandlePlot: NSView {
             }
             return priceTop + level.fraction * priceHeight
         case .rsi: return indicators.rsi ? rsiTop + level.fraction * rsiHeight : nil
+        case .study(let id):
+            let target = OscillatorPane.study(id)
+            guard studyIDs.contains(target) else { return nil }
+            let area = panePlot(target)
+            return area.top + level.fraction * area.height
         case .wave: return hasWave ? waveTop + level.fraction * waveHeight : nil
         }
     }
@@ -1571,6 +1662,9 @@ final class CandlePlot: NSView {
             cg.strokePath()
             cg.restoreGState()
         }
+        for plot in studyPlots where !plot.pane {
+            drawStudy(plot, cg, indices, top: priceTop, height: priceHeight, y: y)
+        }
         if !priceLines.isEmpty || simulation != nil {
             drawPriceLines(cg, indices: indices, height: height) { priceTop + (top - $0) / range * height }
         }
@@ -1609,6 +1703,12 @@ final class CandlePlot: NSView {
         orderHandles = account.draw(in: cg, scale: drawingScale, indices: indices, dark: dark, pointer: tradePoint,
                                    zone: calendar.timeZone, trades: accountTradeMarks, moving: orderDrag?.price == nil ? nil : orderDrag?.handle.level,
                                    hoveredOrder: hoveredOrder, collect: { self.tradeLabels.append($0) })
+        for i in studyPlots.indices where studyPlots[i].pane {
+            studyPlots[i].fit(indices)
+            let plot = studyPlots[i], area = panePlot(plot.panel)
+            let axis = self.scale(plot.panel)
+            drawStudy(plot,cg,indices,top:area.top,height:area.height) { area.top + axis.fraction(at:$0)*area.height }
+        }
         if indicators.rsi { drawRSI(cg, indices: indices) }
         if hasWave { drawWave(cg, indices: indices, yPrice: y) }
         if let timeline, let time = timeline.cursor, let synced, inspecting {
@@ -1846,6 +1946,7 @@ private extension CandlePlot {
         var left: CGFloat = compact ? 7 : 20
         let showValues = left + titles.reduce(0) { $0 + width($1) + gap } <= bounds.width
         for (i, line) in priceLines.enumerated() {
+            cg.setLineDash(phase: 0, lengths: line.dashed ? [4,3] : [])
             let color = Ink.overlay(line.color(at: selected), dark: dark)
             let title = showValues ? titles[i] : labels[i]
             let advance = width(title) + gap
@@ -2108,52 +2209,61 @@ private extension CandlePlot {
     func drawPaneAxis(_ pane: OscillatorPane, top: CGFloat, height: CGFloat) {
         guard let scale = port.paneScales[pane] else { return }
         let step = max(1, ceil(scale.span / max(2, height / 35) / 5) * 5)
+        let bounded = pane == .rsi || studyPlots.contains { $0.panel == pane && $0.rsiPoints != nil }
         for value in stride(from: floor(scale.value(at: 0) / step) * step, through: scale.value(at: 1), by: -step) {
-            if pane == .rsi && !(0...100).contains(value) { continue }
+            if bounded && !(0...100).contains(value) { continue }
             let y = top + scale.fraction(at: value) * height
             guard y > top + 6, y < top + height - 6 else { continue }
             text(String(Int(value)), center: CGPoint(x: (right + bounds.width) / 2, y: y))
         }
     }
 
-    func drawRSI(_ cg: CGContext, indices: ClosedRange<Int>) {
-        let settings = indicators.settings
-        let purple = Ink.color(dark ? 0xb697ff : 0x7e57c2)
-        let average = Ink.color(dark ? 0xe9ebf2 : 0x111111)
+    func drawRSI(_ cg: CGContext, indices: ClosedRange<Int>, pane: OscillatorPane = .rsi,
+                 study: StudyInstance? = nil, points: [RSISettings.Point?]? = nil) {
+        let settings = study?.rsiSettings ?? indicators.settings
+        let oscillator = points ?? self.oscillator
+        let (rsiTop, rsiHeight) = panePlot(pane)
+        let rsiStart = start(pane)
+        func color(_ key: String) -> NSColor {
+            Ink.overlay(study?.colors[key] ?? RSISettings.color(key, dark: dark), dark: dark)
+        }
+        func visible(_ key: String) -> Bool { study?.hidden.contains(key) != true }
+        let strength = color("strength")
+        let average = color("signal")
         let selected = hoveredIndex ?? data.count - 1
         let point = oscillator[selected]
-        let top = priceBottom + 1
-        drawDivider(cg, y: priceBottom)
+        let top = rsiStart + 1
+        drawDivider(cg, y: rsiStart)
         caption("RSI \(settings.length)   \(point.map { priceText($0.value) } ?? "—")",
-                x: 7, y: top, color: purple)
+                x: 7, y: top, color: strength)
         if settings.showEMA {
             caption("EMA \(settings.emaLength)   \(point.map { priceText($0.ema) } ?? "—")",
                     x: compact ? 87 : 112, y: top, color: average)
         }
 
-        let axis = scale(.rsi)
+        let axis = scale(pane)
         func y(_ value: Double) -> CGFloat { rsiTop + axis.fraction(at: value) * rsiHeight }
         cg.saveGState()
         defer { cg.restoreGState() }
         cg.clip(to: CGRect(x: 0, y: rsiTop, width: bounds.width, height: rsiHeight))
-        drawPaneAxis(.rsi, top: rsiTop, height: rsiHeight)
+        drawPaneAxis(pane, top: rsiTop, height: rsiHeight)
         let upper = y(Double(settings.upper)), lower = y(Double(settings.lower))
         if settings.background {
-            cg.setFillColor(purple.withAlphaComponent(dark ? 0.14 : 0.09).cgColor)
+            cg.setFillColor(color("background").withAlphaComponent(dark ? 0.14 : 0.09).cgColor)
             cg.fill(CGRect(x: 0, y: upper, width: right, height: lower - upper))
         }
         cg.saveGState()
         if settings.showBands {
             cg.setLineDash(phase: 0, lengths: [4, 4])
             cg.setLineWidth(1)
-            for level in [settings.upper, 50, settings.lower] {
+            for (key, level) in [("upper", settings.upper), ("middle", 50), ("lower", settings.lower)] where visible(key) {
                 let pos = y(Double(level))
-                cg.setStrokeColor(label.withAlphaComponent(level == 50 ? 0.35 : 0.7).cgColor)
+                cg.setStrokeColor(color(key).withAlphaComponent(level == 50 ? 0.35 : 0.7).cgColor)
                 cg.move(to: CGPoint(x: 0, y: pos))
                 cg.addLine(to: CGPoint(x: right, y: pos))
                 cg.strokePath()
                 let gap: CGFloat = compact ? 10 : 13
-                if port.paneScales[.rsi] == nil && lower - upper > gap && (level != 50 || min(lower - pos, pos - upper) > gap) {
+                if port.paneScales[pane] == nil && lower - upper > gap && (level != 50 || min(lower - pos, pos - upper) > gap) {
                     text("\(level)", center: CGPoint(x: (right + bounds.width) / 2, y: pos))
                 }
             }
@@ -2200,22 +2310,25 @@ private extension CandlePlot {
             }
             cg.restoreGState()
         }
-        if settings.overbought { gradient(Ink.color(0x4caf50), from: upper, to: y(100)) }
-        if settings.oversold { gradient(Ink.color(0xf23645), from: lower, to: y(0)) }
+        if settings.overbought { gradient(color("highFill"), from: upper, to: y(100)) }
+        if settings.oversold { gradient(color("lowFill"), from: lower, to: y(0)) }
         cg.setLineDash(phase: 0, lengths: [])
         cg.setLineJoin(.round)
         if settings.showEMA {
+            if study?.dashed?.contains("signal") == true { cg.setLineDash(phase: 0, lengths: [4, 3]) }
             cg.setLineWidth(1.25)
             cg.setStrokeColor(average.cgColor)
             cg.addPath(ema)
             cg.strokePath()
         }
+        guard visible("strength") else { cg.restoreGState(); return }
+        cg.setLineDash(phase: 0, lengths: study?.dashed?.contains("strength") == true ? [4, 3] : [])
         cg.setLineWidth(1.6)
-        cg.setStrokeColor(purple.cgColor)
+        cg.setStrokeColor(strength.cgColor)
         cg.addPath(rsi)
         cg.strokePath()
         if let point, hoveredIndex != nil || first == last {
-            cg.setFillColor(purple.cgColor)
+            cg.setFillColor(strength.cgColor)
             cg.fillEllipse(in: CGRect(x: x(selected) - 3, y: y(point.value) - 3, width: 6, height: 6))
         }
         cg.restoreGState()
@@ -2234,6 +2347,7 @@ private extension CandlePlot {
         }
         waveFit = PaneScale(center: 0, span: ceil(range / 10) * 20)
         let axis = scale(.wave)
+        let (waveTop, waveHeight) = panePlot(.wave)
         func y(_ v: Double) -> CGFloat { waveTop + axis.fraction(at: v) * waveHeight }
         cg.saveGState()
         defer { cg.restoreGState() }
@@ -2313,11 +2427,12 @@ private extension CandlePlot {
         cg.clip(to: CGRect(x: 0, y: priceTop, width: right, height: bottom - priceTop))
         let surface = Ink.surface(dark)
         let radius: CGFloat = compact ? 5.5 : 6.5
+        let waveBottom = waveTop + waveHeight + 8
         var lastScoreEnd: CGFloat = -1
         for i in indices {
             guard let p = wavePoints[i], p.cross != 0, p.setup || settings.showCrosses else { continue }
             let px = x(i), py = y(p.slow)
-            let inside = py >= waveTop && py <= bottom - 7
+            let inside = py >= waveTop && py <= waveBottom - 7
             guard p.setup else {
                 guard inside else { continue }
                 cg.setLineWidth(1.3)
@@ -2355,7 +2470,7 @@ private extension CandlePlot {
                         CGPoint(x: px, y: py + radius), CGPoint(x: px - radius, y: py)])
             }
             let top = long ? py - radius - 16 : py + radius + 1
-            if inside && top >= waveTop && top < bottom - 14 && total > 0 && !compact &&
+            if inside && top >= waveTop && top < waveBottom - 14 && total > 0 && !compact &&
                 waveHeight > 60 && px > lastScoreEnd + 21 && px < right - 16 {
                 let scoreColor = dark ? tint : Ink.color(long ? 0x007363 : 0xbc3049)
                 caption("\(passed)/\(total)", x: px - 9, y: top, color: scoreColor, limit: right)
@@ -2368,6 +2483,83 @@ private extension CandlePlot {
                 guard min(base, tip) >= priceTop + 2 && max(base, tip) <= priceBottom - 2 else { continue }
                 marker([CGPoint(x: px, y: tip), CGPoint(x: px + 6, y: base),
                         CGPoint(x: px, y: base), CGPoint(x: px - 6, y: base)])
+            }
+        }
+    }
+}
+
+private extension CandlePlot {
+    func drawStudy(_ plot: StudyPlot, _ cg: CGContext, _ indices: ClosedRange<Int>,
+                   top: CGFloat, height: CGFloat, y: (Double) -> CGFloat) {
+        cg.saveGState()
+        defer { cg.restoreGState() }
+        cg.setLineDash(phase:0,lengths:[])
+        let selected = hoveredIndex ?? data.count-1
+        if let points = plot.rsiPoints {
+            drawRSI(cg, indices: indices, pane: plot.panel, study: plot.instance, points: points)
+            cg.clip(to: CGRect(x: 0, y: top, width: right, height: height))
+            drawStudyMarkers(plot, cg, indices, top: top, height: height, y: y)
+            return
+        }
+        if plot.pane {
+            let edge = start(plot.panel)
+            drawDivider(cg,y:edge)
+            let values = plot.lines.compactMap { line in line.values[selected].map { priceText($0) } }
+            caption(plot.instance.title + "    " + (plot.error ?? values.joined(separator:"   ")),
+                    x:7,y:edge+1,color:label,limit:right-10)
+            let axis = scale(plot.panel)
+            if height > 24 {
+                for fraction in (height > 56 ? [0.12,0.5,0.88] : [0.5]) {
+                    text(priceText(axis.value(at:fraction)),center:CGPoint(x:(right+bounds.width)/2,y:top+fraction*height))
+                }
+            }
+        } else if let error = plot.error, studyPlots.first(where: { !$0.pane && $0.error != nil })?.panel == plot.panel {
+            caption(plot.instance.name + " · " + error,x:7,y:top+2,color:label,limit:right-12)
+        }
+        cg.clip(to:CGRect(x:0,y:top,width:right,height:height))
+        for (a,b) in plot.program.fills {
+            guard let first = plot.lines.first(where: { $0.title == a }),
+                  let other = plot.lines.first(where: { $0.title == b }) else { continue }
+            cg.setFillColor(Ink.overlay(first.color,dark:dark).withAlphaComponent(0.10).cgColor)
+            for i in indices where i > 0 {
+                guard let u = first.values[i-1], let v = first.values[i],
+                      let w = other.values[i], let z = other.values[i-1] else { continue }
+                cg.addLines(between:[CGPoint(x:x(i-1),y:y(u)), CGPoint(x:x(i),y:y(v)),
+                                     CGPoint(x:x(i),y:y(w)), CGPoint(x:x(i-1),y:y(z))])
+                cg.fillPath()
+            }
+        }
+        if plot.pane {
+            for line in plot.lines {
+                let kind = plot.program.steps.first { $0.id == line.title }?.kind
+                let color = Ink.overlay(line.color,dark:dark)
+                cg.setStrokeColor(color.cgColor)
+                cg.setFillColor(color.withAlphaComponent(0.72).cgColor)
+                cg.setLineWidth(kind == .level ? 0.8 : 1.5)
+                cg.setLineDash(phase:0,lengths:kind == .level || plot.instance.dashed?.contains(line.title) == true ? [4,3] : [])
+                var drawing = false
+                for i in indices {
+                    guard let v = line.values[i] else { drawing = false; continue }
+                    let p = CGPoint(x:x(i),y:y(v))
+                    if kind == .histogram {
+                        cg.fill(CGRect(x:p.x-port.spacing*0.35,y:min(y(0),p.y),width:port.spacing*0.7,height:abs(p.y-y(0))))
+                    } else if drawing { cg.addLine(to:p) }
+                    else { cg.move(to:p); drawing = true }
+                }
+                cg.strokePath()
+            }
+        }
+        drawStudyMarkers(plot, cg, indices, top: top, height: height, y: y)
+    }
+
+    func drawStudyMarkers(_ plot: StudyPlot, _ cg: CGContext, _ indices: ClosedRange<Int>,
+                          top: CGFloat, height: CGFloat, y: (Double) -> CGFloat) {
+        for (n,key) in plot.program.outputs.enumerated() {
+            guard let values = plot.markers[key.id] else { continue }
+            cg.setFillColor(Ink.overlay(plot.instance.color(key.id,at:n),dark:dark).cgColor)
+            for i in indices where values[i] == 1 {
+                let pos = plot.pane ? top+height-5 : y(data[i].low)+7
+                cg.fillEllipse(in:CGRect(x:x(i)-3.5,y:pos-3.5,width:7,height:7))
             }
         }
     }
